@@ -62,4 +62,14 @@ describe("modeNormalizationFix", () => {
     const res = modeNormalizationFix.onOutbound?.(msg, {} as OutboundContext);
     expect((res as { params: { modeId: string } }).params.modeId).toBe("yolo");
   });
+
+  it("preserves natively supported modes (accept-edits, plan) and maps dangerously-skip-permissions to auto on ACP >= 1.5.29", () => {
+    const modernModes = new Set(["default", "accept-edits", "auto", "plan"]);
+    expect(normalizeModeId("accept-edits", modernModes)).toBe("accept-edits");
+    expect(normalizeModeId("plan", modernModes)).toBe("plan");
+    expect(normalizeModeId("auto", modernModes)).toBe("auto");
+    expect(normalizeModeId("dangerously-skip-permissions", modernModes)).toBe("auto");
+    expect(normalizeModeId("yolo", modernModes)).toBe("auto");
+    expect(normalizeModeId("auto_edit", modernModes)).toBe("accept-edits");
+  });
 });

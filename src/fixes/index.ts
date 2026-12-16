@@ -1,5 +1,4 @@
 import type { AcpFix } from "../core/types.js";
-import { missingLocalharnessFix } from "./missing-localharness/index.js";
 import { missingSystemPromptFix } from "./missing-system-prompt/index.js";
 import { missingSlashSkillsFix } from "./missing-slash-skills/index.js";
 import { subagentHangFix } from "./subagent-hang/index.js";
@@ -7,7 +6,6 @@ import { malformedStreamSyntaxFix } from "./malformed-stream-syntax/index.js";
 import { activeTurnCollisionFix } from "./active-turn-collision/index.js";
 import { staleMcpEndpointsFix } from "./stale-mcp-endpoints/index.js";
 import { orphanedCheckpointsFix } from "./orphaned-checkpoints/index.js";
-import { droppedHistoryChunksFix } from "./dropped-history-chunks/index.js";
 import { noisyStderrLogsFix } from "./noisy-stderr-logs/index.js";
 import { nonCanonicalModeIdsFix } from "./non-canonical-mode-ids/index.js";
 import { silentBackgroundTasksFix } from "./silent-background-tasks/index.js";
@@ -17,7 +15,6 @@ import { interleavedStreamToolCallsFix } from "./interleaved-stream-tool-calls/i
 import { missingQuestionFallbackFix } from "./missing-question-fallback/index.js";
 import { prematureTurnStopFix } from "./premature-turn-stop/index.js";
 import { repetitiveToolLoopFix } from "./repetitive-tool-loop/index.js";
-import { gatedThirdPartyModelsFix } from "./gated-third-party-models/index.js";
 import { flattenedModelEffortsFix } from "./flattened-model-efforts/index.js";
 import { createTelemetryFix } from "../otel/index.js";
 
@@ -52,7 +49,6 @@ export * from "../otel/index.js";
 export function createDefaultFixes(): AcpFix[] {
   return [
     createTelemetryFix(),
-    missingLocalharnessFix,
     missingSystemPromptFix,
     missingSlashSkillsFix,
     subagentHangFix,
@@ -65,10 +61,8 @@ export function createDefaultFixes(): AcpFix[] {
     interleavedStreamToolCallsFix,
     staleMcpEndpointsFix,
     orphanedCheckpointsFix,
-    droppedHistoryChunksFix,
     noisyStderrLogsFix,
     flattenedModelEffortsFix,
-    gatedThirdPartyModelsFix,
     nonCanonicalModeIdsFix,
     missingQuestionFallbackFix,
     prematureTurnStopFix,

@@ -132,6 +132,7 @@ export const SELECTED_BASE_MODEL_KEY = "selectedBaseModel";
 export const SELECTED_EFFORT_KEY = "selectedEffort";
 export const MODEL_VARIANTS_KEY = "modelVariants";
 export const KNOWN_THINKING_MODELS_KEY = "knownThinkingModels";
+export const NATIVE_THOUGHT_LEVEL_KEY = "nativeThoughtLevel";
 
 export function getSelectedBaseModel(session: CachedSessionMetadata): string | undefined {
   return getFixData<string>(session, SELECTED_BASE_MODEL_KEY);
@@ -319,6 +320,19 @@ function resolveTargetSession(
   return id && cache ? getOrCreateSession(cache, id) : undefined;
 }
 
+function markNativeThoughtLevel(
+  options: Array<Record<string, unknown>>,
+  session?: CachedSessionMetadata,
+): void {
+  if (!session) return;
+  const hasNative = options.some(
+    (opt) => opt?.id === EFFORT_OPTION_ID || opt?.category === EFFORT_OPTION_ID,
+  );
+  if (hasNative) {
+    setFixData(session, NATIVE_THOUGHT_LEVEL_KEY, true);
+  }
+}
+
 export function filterConfigOptions(
   payload: unknown,
   cache?: SessionCache,
@@ -333,6 +347,8 @@ export function filterConfigOptions(
   const session = resolveTargetSession(obj.sessionId, fallbackSessionId, cache);
   const modelsResult = collapseModels(obj.models, session);
   if (!Array.isArray(obj.configOptions)) return;
+
+  markNativeThoughtLevel(obj.configOptions, session);
 
   obj.configOptions = obj.configOptions.filter(
     (opt) => opt?.id !== "mode" && opt?.category !== "mode",
@@ -395,24 +411,56 @@ function handleModelConfig(
   });
 }
 
+function handleNativeModelConfig(
+  params: { value?: unknown; type?: unknown },
+  session: CachedSessionMetadata,
+  val: string,
+): void {
+  const p = parseModelAndEffort(val);
+  setSelectedBaseModel(session, p.baseModelId);
+  params.value = p.baseModelId;
+  session.lastConfigOptions.set("model", {
+    value: p.baseModelId,
+    type: typeof params.type === "string" ? params.type : "select",
+  });
+}
+
+function handleNativeEffortConfig(
+  params: { configId?: string; value?: unknown; type?: unknown },
+  session: CachedSessionMetadata,
+  configId: string,
+  val: string,
+): void {
+  const effort = normalizeEffort(val);
+  setSelectedEffort(session, effort);
+  params.value = effort;
+  session.lastConfigOptions.set(configId, {
+    value: effort,
+    type: typeof params.type === "string" ? params.type : "select",
+  });
+}
+
 function handleSetConfig(
   params: { sessionId?: string; configId?: string; value?: unknown; type?: unknown },
   session: CachedSessionMetadata,
 ): void {
   if (typeof params.configId !== "string") return;
   const val = String(params.value ?? "");
-  const selectedBaseModel = getSelectedBaseModel(session);
+  const hasNativeThoughtLevel = Boolean(getFixData<boolean>(session, NATIVE_THOUGHT_LEVEL_KEY));
   if (params.configId === "model") {
-    handleModelConfig(params, session, val);
-  } else if (params.configId === "thinking_level") {
-    const effort = normalizeEffort(val);
-    setSelectedEffort(session, effort);
-    params.value = effort;
-    session.lastConfigOptions.set("thinking_level", {
-      value: effort,
-      type: typeof params.type === "string" ? params.type : "select",
-    });
-  } else if (EFFORT_CONFIG_IDS.has(params.configId) && selectedBaseModel) {
+    if (hasNativeThoughtLevel) handleNativeModelConfig(params, session, val);
+    else handleModelConfig(params, session, val);
+    return;
+  }
+  if (
+    params.configId === "thinking_level" ||
+    (params.configId === EFFORT_OPTION_ID && hasNativeThoughtLevel)
+  ) {
+    handleNativeEffortConfig(params, session, params.configId, val);
+    return;
+  }
+  const selectedBaseModel = getSelectedBaseModel(session);
+  if (EFFORT_CONFIG_IDS.has(params.configId) && selectedBaseModel) {
     const effort = normalizeEffort(val);
     setSelectedEffort(session, effort);
     const composite = composeModelId(selectedBaseModel, effort, session);

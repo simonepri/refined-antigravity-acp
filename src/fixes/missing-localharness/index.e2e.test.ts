@@ -17,7 +17,7 @@ describe("missing-localharness e2e", () => {
     }
   });
 
-  it("problem: raw agy binary in isolated directory without sibling harness crashes on session/new", async () => {
+  it("verified: raw agy binary runs standalone from isolated directory without sibling localharness in ACP >= 1.5.29", async () => {
     const isolatedDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-isolated-"));
     const [origBin] = agyCommand();
     const isolatedBin = path.join(isolatedDir, path.basename(origBin));
@@ -30,12 +30,13 @@ describe("missing-localharness e2e", () => {
     });
     activeClients.push(rawClient);
     await rawClient.initialize();
-    await expect(rawClient.newSession()).rejects.toThrow(/localharness/i);
+    const res = await rawClient.newSession();
+    expect(res.sessionId).toBeDefined();
     await rawClient.close();
     fs.rmSync(isolatedDir, { recursive: true, force: true });
   });
 
-  it("solution: wrapped connector automatically resolves ANTIGRAVITY_HARNESS_PATH and succeeds", async () => {
+  it("solution: wrapped connector succeeds cleanly from isolated directory", async () => {
     const isolatedDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-isolated-"));
     const [origBin] = agyCommand();
     const isolatedBin = path.join(isolatedDir, path.basename(origBin));

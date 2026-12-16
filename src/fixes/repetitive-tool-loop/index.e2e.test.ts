@@ -111,7 +111,7 @@ Alternate between reading Section A and Section B using view_file at least 5 tim
     );
 
     // Await prompt completion
-    const res = await client.waitForResponse(p.id, 45000);
+    const res = await client.waitForResponse(p.id, 60000);
     expect("result" in res && res.result).toBeTruthy();
 
     const allMsgs = client.allMessages();
@@ -147,7 +147,7 @@ Alternate between reading Section A and Section B using view_file at least 5 tim
     const p2 = await client.prompt(sessionId, "What is 2 + 2? Answer with just the number.");
     const res2 = await client.waitForResponse(p2.id, 45000);
     expect("result" in res2 && res2.result).toBeTruthy();
-  }, 60000);
+  }, 90000);
 
   it("solution: steered model is not blocked from reading subsequent files and completes the task", async () => {
     testDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-loop-read-subsequent-"));

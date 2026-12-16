@@ -68,6 +68,13 @@ describe("active-turn-collision e2e", () => {
     try {
       await client.initialize();
       const { sessionId } = await client.newSession();
+      await client.send({
+        jsonrpc: "2.0",
+        id: 100,
+        method: "session/set_mode",
+        params: { sessionId, modeId: "auto" },
+      } as unknown as AcpStreamMessage);
+      await client.waitForResponse(100, 10000);
 
       // Trigger a tool execution (listing files or running shell sleep)
       const p1 = await client.prompt(
@@ -92,7 +99,7 @@ describe("active-turn-collision e2e", () => {
       // Send steering message asking the agent to resume or check what was happening
       const p2 = await client.prompt(
         sessionId,
-        "What tool were you running, and did it finish? If not, just echo 'interrupted successfully'.",
+        "What tool were you running, and did it finish? Do not run any tools; just reply in plain text with 'interrupted successfully'.",
       );
 
       // Prompt 1 settles (cancelled or aborted)

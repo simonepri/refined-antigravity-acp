@@ -1,6 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { spawnRawAgy, spawnWrapped, type AcpTestClient } from "../../test-utils/index.js";
-import { CLIENT_NAME_ENV } from "./index.js";
 
 type ConfigOptions = Array<{ id?: string; options?: Array<{ value?: string }> }>;
 
@@ -21,7 +20,7 @@ describe("gated-third-party-models e2e", () => {
     }
   });
 
-  it("problem: raw agy offers only Gemini models to a client that is not Zed, Xcode or JetBrains", async () => {
+  it("verified: raw agy binary exposes third-party models regardless of clientInfo.name in ACP >= 1.5.29", async () => {
     const rawClient = await spawnRawAgy();
     activeClients.push(rawClient);
     await rawClient.initialize({ name: "test-client", version: "1.0.0" });
@@ -29,13 +28,12 @@ describe("gated-third-party-models e2e", () => {
 
     const ids = modelIds(res);
     expect(ids.length).toBeGreaterThan(0);
-    expect(ids.every((id) => id.startsWith("gemini"))).toBe(true);
+    expect(ids.some((id) => !id.startsWith("gemini"))).toBe(true);
 
     await rawClient.close();
   });
 
-  it("solution: wrapped connector with REFINED_AGY_CLIENT_NAME=zed exposes non-Gemini models", async () => {
-    vi.stubEnv(CLIENT_NAME_ENV, "zed");
+  it("solution: wrapped connector exposes third-party models natively without client name override", async () => {
     const wrappedClient = await spawnWrapped();
     activeClients.push(wrappedClient);
     await wrappedClient.initialize({ name: "test-client", version: "1.0.0" });

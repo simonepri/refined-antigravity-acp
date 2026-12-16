@@ -19,6 +19,7 @@ Usage:
 
 Options:
   -y, --yes                             Accept Google Terms of Service non-interactively
+  -f, --force                           Re-download and reinstall the official ACP binary
 `);
 }
 
@@ -27,8 +28,9 @@ async function handleCliArgs(args: string[]): Promise<boolean> {
 
   if (firstArg === "setup") {
     const autoAccept = args.includes("--yes") || args.includes("-y");
+    const force = args.includes("--force") || args.includes("-f") || args.includes("--reinstall");
     const target = parseSetupTarget(args);
-    const success = await runSetup(target, { autoAccept });
+    const success = await runSetup(target, { autoAccept, force });
     if (!success) {
       process.exit(1);
     }

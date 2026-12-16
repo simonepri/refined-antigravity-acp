@@ -12,7 +12,7 @@ describe("non-canonical-mode-ids e2e", () => {
     }
   });
 
-  it("problem: raw agy rejects non-canonical modeId 'accept-edits'", async () => {
+  it("problem: raw agy rejects non-canonical modeId 'dangerously-skip-permissions'", async () => {
     const rawClient = await spawnRawAgy();
     activeClients.push(rawClient);
     await rawClient.initialize();
@@ -22,7 +22,7 @@ describe("non-canonical-mode-ids e2e", () => {
       jsonrpc: "2.0",
       id: 201,
       method: "session/set_mode",
-      params: { sessionId, modeId: "accept-edits" },
+      params: { sessionId, modeId: "dangerously-skip-permissions" },
     } as unknown as AcpStreamMessage);
 
     const res = await rawClient.waitForResponse(201);
@@ -30,21 +30,29 @@ describe("non-canonical-mode-ids e2e", () => {
     await rawClient.close();
   });
 
-  it("solution: wrapped connector normalizes 'accept-edits' to 'auto_edit' and succeeds", async () => {
+  it("solution: wrapped connector normalizes 'dangerously-skip-permissions' and preserves native 'accept-edits' and 'plan'", async () => {
     const wrappedClient = await spawnWrapped();
     activeClients.push(wrappedClient);
     await wrappedClient.initialize();
     const { sessionId } = await wrappedClient.newSession();
 
-    await wrappedClient.send({
-      jsonrpc: "2.0",
-      id: 202,
-      method: "session/set_mode",
-      params: { sessionId, modeId: "accept-edits" },
-    } as unknown as AcpStreamMessage);
+    for (const [idx, modeId] of [
+      "dangerously-skip-permissions",
+      "accept-edits",
+      "plan",
+    ].entries()) {
+      const reqId = 202 + idx;
+      await wrappedClient.send({
+        jsonrpc: "2.0",
+        id: reqId,
+        method: "session/set_mode",
+        params: { sessionId, modeId },
+      } as unknown as AcpStreamMessage);
 
-    const res = await wrappedClient.waitForResponse(202);
-    expect("result" in res && res.result).toBeTruthy();
+      const res = await wrappedClient.waitForResponse(reqId);
+      expect("result" in res && res.result).toBeTruthy();
+    }
+
     await wrappedClient.close();
   });
 });

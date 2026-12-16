@@ -248,4 +248,79 @@ describe("flattened-model-efforts unit tests", () => {
       });
     }
   });
+
+  it("passes native thought_level and clean model config options through unchanged on ACP >= 1.5.29", async () => {
+    const cache = createSessionCache();
+    const session = getOrCreateSession(cache, "session-native");
+
+    filterConfigOptions(
+      {
+        sessionId: "session-native",
+        models: {
+          availableModels: [
+            { modelId: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" },
+            { modelId: "gemini-4-neon-xhigh", name: "Gemini 4 Neon (XHigh)" },
+          ],
+          currentModelId: "gemini-4-neon-high",
+        },
+        configOptions: [
+          {
+            id: "model",
+            category: "model",
+            currentValue: "gemini-4-neon",
+            options: [
+              { value: "gemini-4-neon", name: "Gemini 4 Neon" },
+              { value: "gemini-4-carbon", name: "Gemini 4 Carbon" },
+            ],
+          },
+          {
+            id: "thought_level",
+            category: "thought_level",
+            currentValue: "high",
+            options: [
+              { value: "low", name: "Low" },
+              { value: "high", name: "High" },
+              { value: "xhigh", name: "Extra" },
+            ],
+          },
+        ],
+      },
+      cache,
+      "session-native",
+    );
+
+    const context = createMockContext({ sessionCache: cache, session });
+
+    const thoughtMsg = {
+      jsonrpc: "2.0" as const,
+      id: 301,
+      method: ACP_METHODS.SESSION_SET_CONFIG_OPTION,
+      params: { sessionId: "session-native", configId: "thought_level", value: "xhigh" },
+    };
+    const resThought = await flattenedModelEffortsFix.onOutbound?.(thoughtMsg, context);
+    expect(resThought && isJsonRpcRequest(resThought)).toBe(true);
+    if (resThought && isJsonRpcRequest(resThought)) {
+      expect(resThought.params).toEqual({
+        sessionId: "session-native",
+        configId: "thought_level",
+        value: "xhigh",
+      });
+    }
+
+    const modelMsg = {
+      jsonrpc: "2.0" as const,
+      id: 302,
+      method: ACP_METHODS.SESSION_SET_CONFIG_OPTION,
+      params: { sessionId: "session-native", configId: "model", value: "gemini-4-carbon" },
+    };
+    const resModel = await flattenedModelEffortsFix.onOutbound?.(modelMsg, context);
+    expect(resModel && isJsonRpcRequest(resModel)).toBe(true);
+    if (resModel && isJsonRpcRequest(resModel)) {
+      expect(resModel.params).toEqual({
+        sessionId: "session-native",
+        configId: "model",
+        value: "gemini-4-carbon",
+      });
+    }
+  });
 });

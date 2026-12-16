@@ -14,11 +14,11 @@ describe("dangling-tool-calls & stream-stability e2e", () => {
     }
   });
 
-  it("problem: raw agy omits messageId on agent_message_chunk updates", async () => {
+  it("verified: raw agy natively emits messageId on agent_message_chunk updates in ACP >= 1.5.29", async () => {
     const client = await spawnRawAgy();
     activeClients.push(client);
     await client.initialize();
-    const { sessionId } = await client.newSession({ modeId: "yolo" });
+    const { sessionId } = await client.newSession();
 
     const p = await client.prompt(sessionId, "Reply with 'Hello world' and nothing else.");
     await client.waitForResponse(p.id, 45000);
@@ -32,17 +32,17 @@ describe("dangling-tool-calls & stream-stability e2e", () => {
       .filter((u): u is SessionUpdatePayload => u?.sessionUpdate === "agent_message_chunk");
 
     expect(messageChunks.length).toBeGreaterThan(0);
-    // Raw agy never includes messageId on agent_message_chunk
     for (const chunk of messageChunks) {
-      expect(chunk.messageId).toBeUndefined();
+      expect(typeof chunk.messageId).toBe("string");
+      expect((chunk.messageId as string).length).toBeGreaterThan(0);
     }
   }, 60000);
 
-  it("solution: wrapped connector attaches stable messageId to all agent_message_chunks in turn", async () => {
+  it("solution: wrapped connector preserves stable messageId across all agent_message_chunks in turn", async () => {
     const client = await spawnWrapped();
     activeClients.push(client);
     await client.initialize();
-    const { sessionId } = await client.newSession({ modeId: "yolo" });
+    const { sessionId } = await client.newSession();
 
     const p = await client.prompt(sessionId, "Reply with 'Hello world' and nothing else.");
     await client.waitForResponse(p.id, 45000);
@@ -59,7 +59,7 @@ describe("dangling-tool-calls & stream-stability e2e", () => {
     const firstMessageId = messageChunks[0]?.messageId;
     expect(firstMessageId).toBeDefined();
     expect(typeof firstMessageId).toBe("string");
-    expect(firstMessageId).toMatch(/^msg_[0-9a-f-]{36}$/);
+    expect((firstMessageId as string).length).toBeGreaterThan(0);
 
     // All chunks in the same turn must share the exact same messageId
     for (const chunk of messageChunks) {

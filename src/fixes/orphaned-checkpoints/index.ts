@@ -35,7 +35,11 @@ export const DONE_CH_PANIC_MARKER = "could not find doneCh for checkpoint";
 
 export function getConversationDbPath(sessionId: string): string {
   const geminiHome = process.env.GEMINI_HOME || join(homedir(), ".gemini");
-  return join(geminiHome, "antigravity-acp", "conversations", `${sessionId}.db`);
+  const cliPath = join(geminiHome, "antigravity-cli", "conversations", `${sessionId}.db`);
+  if (existsSync(cliPath)) return cliPath;
+  const acpPath = join(geminiHome, "antigravity-acp", "conversations", `${sessionId}.db`);
+  if (existsSync(acpPath)) return acpPath;
+  return cliPath;
 }
 
 export function extractExecutorMetadataStepIdx(data: Uint8Array): number | null {

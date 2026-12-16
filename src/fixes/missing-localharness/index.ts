@@ -97,13 +97,15 @@ export const harnessResolutionFix = missingLocalharnessFix;
 
 export async function resolveBinaryCommand(): Promise<[string, ...string[]]> {
   const [initialCmd, ...args] = agyCommand();
-  let cmd = initialCmd;
-  if (!fs.existsSync(cmd)) {
-    try {
-      cmd = await ensureAntigravityBinary();
-    } catch (err) {
-      console.error("[refined-antigravity-acp] Failed to auto-download binary:", err);
-    }
+  if (fs.existsSync(initialCmd)) {
+    return [initialCmd, ...args];
   }
-  return [cmd, ...args];
+  try {
+    const downloaded = await ensureAntigravityBinary();
+    const [cmd, ...resolvedArgs] = agyCommand(process.platform, downloaded);
+    return [cmd, ...resolvedArgs];
+  } catch (err) {
+    console.error("[refined-antigravity-acp] Failed to auto-download binary:", err);
+  }
+  return [initialCmd, ...args];
 }

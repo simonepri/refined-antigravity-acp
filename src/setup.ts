@@ -153,6 +153,7 @@ export const GOOGLE_TERMS_URL = "https://antigravity.google/terms";
 
 export interface SetupOptions {
   autoAccept?: boolean | undefined;
+  force?: boolean | undefined;
   restartDaemon?: boolean | undefined;
 }
 
@@ -189,7 +190,7 @@ async function promptTermsAcceptance(): Promise<boolean> {
 }
 
 export async function ensureSetupBinary(options?: SetupOptions): Promise<boolean> {
-  const existingCmd = findExistingBinary();
+  const existingCmd = options?.force ? undefined : findExistingBinary();
   if (existingCmd) {
     console.log(`✓ Google Antigravity ACP binary found: ${existingCmd}`);
     return true;
@@ -206,7 +207,7 @@ export async function ensureSetupBinary(options?: SetupOptions): Promise<boolean
   console.log("\n⬇ Downloading official Google Antigravity ACP binary...");
   try {
     const installed = await ensureAntigravityBinary();
-    console.log(`✓ Installed agy_acp_server to ${installed}\n`);
+    console.log(`✓ Installed Antigravity ACP binary to ${installed}\n`);
     return true;
   } catch (err) {
     console.error(`✗ Failed to download Antigravity ACP binary:`, err);

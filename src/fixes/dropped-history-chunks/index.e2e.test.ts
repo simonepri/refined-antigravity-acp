@@ -1,41 +1,14 @@
 import { afterEach, describe, expect, it } from "vitest";
-import path from "node:path";
-import os from "node:os";
-import { DatabaseSync } from "node:sqlite";
-import type { AcpStreamMessage } from "../../core/types.js";
-import {
-  encodeLengthDelimited,
-  spawnRawAgy,
-  spawnWrapped,
-  type AcpTestClient,
-} from "../../test-utils/index.js";
+import type { AcpStreamMessage, SessionUpdateParams } from "../../core/types.js";
+import { spawnRawAgy, spawnWrapped, type AcpTestClient } from "../../test-utils/index.js";
 
-interface UpdateContent {
-  text?: string;
-  [key: string]: unknown;
-}
-
-interface MessageChunk {
-  delta?: string;
-  [key: string]: unknown;
-}
-
-interface SessionUpdatePayload {
-  content?: UpdateContent;
-  agent_thought_chunk?: MessageChunk;
-  agent_message_chunk?: MessageChunk;
-  thought?: unknown[];
-  message?: unknown[];
-  [key: string]: unknown;
-}
-
-interface SessionUpdateMsg {
-  method?: string;
-  params?: {
-    update?: SessionUpdatePayload;
-    [key: string]: unknown;
-  };
-  [key: string]: unknown;
+function collectUpdateTexts(messages: AcpStreamMessage[], kind: string): string {
+  return messages
+    .filter((m) => "method" in m && m.method === "session/update")
+    .map((m) => ("params" in m ? (m.params as SessionUpdateParams | undefined)?.update : undefined))
+    .filter((u) => u?.sessionUpdate === kind)
+    .map((u) => (u?.content as { text?: string } | undefined)?.text ?? "")
+    .join("");
 }
 
 describe("dropped-history-chunks e2e", () => {
@@ -50,25 +23,14 @@ describe("dropped-history-chunks e2e", () => {
     }
   });
 
-  it("problem: raw agy session/load drops thought & message chunks during replay", async () => {
-    const setupClient = await spawnWrapped();
+  it("verified: raw agy session/load natively replays user and agent message chunks in ACP >= 1.5.29", async () => {
+    const setupClient = await spawnRawAgy();
     activeClients.push(setupClient);
     await setupClient.initialize();
     const { sessionId } = await setupClient.newSession();
+    const p = await setupClient.prompt(sessionId, "Reply with exactly REPLAY_TOKEN_771");
+    await setupClient.waitForResponse(p.id, 45000);
     await setupClient.close();
-
-    const geminiHome = process.env.GEMINI_HOME || path.join(os.homedir(), ".gemini");
-    const dbPath = path.join(geminiHome, "antigravity-acp", "conversations", sessionId + ".db");
-    const d = new DatabaseSync(dbPath);
-
-    const thoughtContent = encodeLengthDelimited(3, Buffer.from("Deep e2e analysis", "utf-8"));
-    const msgContent = encodeLengthDelimited(1, Buffer.from("Here is the answer", "utf-8"));
-    const agentPayload = encodeLengthDelimited(20, Buffer.concat([thoughtContent, msgContent]));
-
-    d.prepare("INSERT INTO steps (idx, status, step_type, step_payload) VALUES (1, 4, 15, ?);").run(
-      agentPayload,
-    );
-    d.close();
 
     const rawClient = await spawnRawAgy();
     activeClients.push(rawClient);
@@ -82,39 +44,23 @@ describe("dropped-history-chunks e2e", () => {
     } as unknown as AcpStreamMessage);
 
     await rawClient.waitForResponse(701, 45000);
-    const rawUpdates = (rawClient.allMessages() as unknown as SessionUpdateMsg[]).filter(
-      (m) => m.method === "session/update",
-    );
-    const rawThoughts = rawUpdates.flatMap(
-      (u) => u.params?.update?.agent_thought_chunk ?? u.params?.update?.thought ?? [],
-    );
-    const rawMessages = rawUpdates.flatMap(
-      (u) => u.params?.update?.agent_message_chunk ?? u.params?.update?.message ?? [],
-    );
-    expect(rawThoughts).toHaveLength(0);
-    expect(rawMessages).toHaveLength(0);
-    await rawClient.close();
-  });
+    const allMsgs = rawClient.allMessages();
+    const replayedUser = collectUpdateTexts(allMsgs, "user_message_chunk");
+    const replayedAgent = collectUpdateTexts(allMsgs, "agent_message_chunk");
 
-  it("solution: wrapped connector restores complete thought and message history on session reload", async () => {
+    expect(replayedUser).toContain("REPLAY_TOKEN_771");
+    expect(replayedAgent).toContain("REPLAY_TOKEN_771");
+    await rawClient.close();
+  }, 90000);
+
+  it("solution: wrapped connector passes through native session/load replay cleanly", async () => {
     const setupClient = await spawnWrapped();
     activeClients.push(setupClient);
     await setupClient.initialize();
     const { sessionId } = await setupClient.newSession();
+    const p = await setupClient.prompt(sessionId, "Reply with exactly REPLAY_TOKEN_882");
+    await setupClient.waitForResponse(p.id, 45000);
     await setupClient.close();
-
-    const geminiHome = process.env.GEMINI_HOME || path.join(os.homedir(), ".gemini");
-    const dbPath = path.join(geminiHome, "antigravity-acp", "conversations", sessionId + ".db");
-    const d = new DatabaseSync(dbPath);
-
-    const thoughtContent = encodeLengthDelimited(3, Buffer.from("Deep e2e analysis", "utf-8"));
-    const msgContent = encodeLengthDelimited(1, Buffer.from("Here is the answer", "utf-8"));
-    const agentPayload = encodeLengthDelimited(20, Buffer.concat([thoughtContent, msgContent]));
-
-    d.prepare("INSERT INTO steps (idx, status, step_type, step_payload) VALUES (1, 4, 15, ?);").run(
-      agentPayload,
-    );
-    d.close();
 
     const wrappedClient = await spawnWrapped();
     activeClients.push(wrappedClient);
@@ -128,22 +74,12 @@ describe("dropped-history-chunks e2e", () => {
     } as unknown as AcpStreamMessage);
 
     await wrappedClient.waitForResponse(702, 45000);
+    const allMsgs = wrappedClient.allMessages();
+    const replayedUser = collectUpdateTexts(allMsgs, "user_message_chunk");
+    const replayedAgent = collectUpdateTexts(allMsgs, "agent_message_chunk");
 
-    const wrappedUpdates = (wrappedClient.allMessages() as unknown as SessionUpdateMsg[]).filter(
-      (m) => m.method === "session/update",
-    );
-    const allDelivered = wrappedUpdates
-      .map(
-        (u) =>
-          u.params?.update?.content?.text ??
-          u.params?.update?.agent_thought_chunk?.delta ??
-          u.params?.update?.agent_message_chunk?.delta ??
-          "",
-      )
-      .join("");
-
-    expect(allDelivered).toContain("Deep e2e analysis");
-    expect(allDelivered).toContain("Here is the answer");
+    expect(replayedUser).toContain("REPLAY_TOKEN_882");
+    expect(replayedAgent).toContain("REPLAY_TOKEN_882");
     await wrappedClient.close();
-  });
+  }, 90000);
 });

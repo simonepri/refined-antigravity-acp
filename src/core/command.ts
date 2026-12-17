@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 
-export const DEFAULT_AGY_VERSION = "1.5.29";
+export const DEFAULT_AGY_VERSION = "1.5.32";
 export const ACP_REGISTRY_URL =
   "https://raw.githubusercontent.com/agentclientprotocol/registry/main/antigravity-acp/agent.json";
 

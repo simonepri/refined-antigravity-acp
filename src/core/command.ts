@@ -7,7 +7,7 @@ export const DEFAULT_AGY_VERSION = "1.5.32";
 export const ACP_REGISTRY_URL =
   "https://raw.githubusercontent.com/agentclientprotocol/registry/main/antigravity-acp/agent.json";
 
-const DEFAULT_CLI_BUILD_ID = "4984632496750592";
+const DEFAULT_CLI_BUILD_ID = "6473668667244544";
 
 const REGISTRY_PLATFORM_KEYS: Readonly<Record<string, string>> = {
   "darwin-arm64": "darwin-aarch64",

@@ -1,12 +1,16 @@
 /**
  * Problem:
- * Standard ACP protocol clients configure custom system prompts, workspace instructions,
- * and personas via `_meta.systemPrompt` (or client-nested metadata). Upstream `agy_acp_server`
- * ignores these metadata fields, providing no native mechanism to inject custom personas or rules.
+ * Standard ACP clients configure custom system prompts, workspace instructions, and personas
+ * via `_meta.systemPrompt` (or nested `_meta.<client>.systemPrompt`). Upstream ignores
+ * `_meta.systemPrompt` directly (ACP >= 1.5.29 supports `_meta.antigravity.systemPrompt.append`,
+ * while legacy `agy_acp_server` <= 1.5.2 had no native system prompt support at all).
  *
  * Solution:
- * Caches client system prompts and dynamically injects them into the initial prompt turn
- * enclosed in `<system_instruction>` and `<user_instruction>` blocks without mutating persisted history.
+ * Detects native `agentCapabilities._meta.antigravity.systemPrompt.append` support on `initialize`
+ * and maps client `_meta.systemPrompt` plus sibling fix instructions directly into
+ * `_meta.antigravity.systemPrompt.append` on `session/new` without polluting user prompt turns.
+ * Falls back to injecting `<system_instruction>` / `<user_instruction>` into the first prompt turn
+ * on legacy servers that do not advertise native append support.
  */
 
 import {
@@ -14,7 +18,10 @@ import {
   isMethod,
   type AcpStreamMessage,
   type AcpFix,
+  type CachedSessionMetadata,
+  type InboundContext,
   type OutboundContext,
+  type SessionCache,
   type SessionPromptParams,
 } from "../../core/types.js";
 import {
@@ -25,6 +32,8 @@ import {
 
 export const INSTRUCTION_BLOCKS_PREFIX_PATTERN =
   /^\s*(?:<\s*(?:system|user)[-_](?:instruction|message)(?:\s+[^>]*)?>[\s\S]*?<\/\s*(?:system|user)[-_](?:instruction|message)\s*>\s*|<\s*skills(?:\s+[^>]*)?>[\s\S]*?<\/\s*skills\s*>\s*)+/i;
+
+const nativeAppendSupport = new WeakMap<SessionCache, boolean>();
 
 export function stripSystemContext(text: string): string {
   return text.replace(INSTRUCTION_BLOCKS_PREFIX_PATTERN, "");
@@ -48,6 +57,20 @@ export function formatSystemContext(
   return blocks.join("\n\n");
 }
 
+function formatNativeSystemAppend(
+  systemPrompt?: string,
+  harnessInstructions: readonly string[] = [],
+): string {
+  const sections: string[] = [];
+  if (harnessInstructions.length > 0) {
+    sections.push(harnessInstructions.map((r) => `- ${r}`).join("\n"));
+  }
+  if (systemPrompt && systemPrompt.trim().length > 0) {
+    sections.push(systemPrompt.trim());
+  }
+  return sections.join("\n\n");
+}
+
 interface PromptChunk {
   type?: string;
   text?: string;
@@ -57,15 +80,13 @@ interface PromptChunk {
 interface OutboundParams {
   sessionId?: string;
   prompt?: PromptChunk[];
-  _meta?: {
-    systemPrompt?: string;
-    [key: string]: unknown;
-  };
+  _meta?: Record<string, unknown>;
   cwd?: string;
 }
 
 function findNestedSystemPrompt(meta: Record<string, unknown>): string | undefined {
-  for (const val of Object.values(meta)) {
+  for (const [key, val] of Object.entries(meta)) {
+    if (key === "antigravity") continue;
     if (val && typeof val === "object" && "systemPrompt" in val) {
       const nested = (val as { systemPrompt?: unknown }).systemPrompt;
       if (typeof nested === "string" && nested.trim().length > 0) {
@@ -109,20 +130,35 @@ export function injectSystemContext(
   }
 }
 
-function handleSessionNewOutbound(msg: AcpStreamMessage, context: OutboundContext): void {
-  const systemPrompt = extractSystemPrompt(msg);
-  if (!systemPrompt || !("id" in msg) || msg.id === null || msg.id === undefined) return;
-  const pending = context.sessionCache.pendingSessionMetadata.get(msg.id) ?? {};
-  pending.fixData ??= new Map();
-  pending.fixData.set("systemPrompt", systemPrompt);
-  recordPendingSessionMetadata(context.sessionCache, msg.id, pending);
+function hasNativeAppendCapability(msg: AcpStreamMessage): boolean {
+  if (!("result" in msg) || !msg.result || typeof msg.result !== "object") return false;
+  const caps = (msg.result as { agentCapabilities?: Record<string, unknown> }).agentCapabilities;
+  const meta = caps?._meta as Record<string, unknown> | undefined;
+  const agy = meta?.antigravity as Record<string, unknown> | undefined;
+  const sp = agy?.systemPrompt as Record<string, unknown> | undefined;
+  return sp?.append === true;
+}
+
+function appendToNativeMeta(params: OutboundParams, addition: string): void {
+  if (!params._meta) params._meta = {};
+  const meta = params._meta;
+  const agy =
+    meta.antigravity && typeof meta.antigravity === "object"
+      ? (meta.antigravity as Record<string, unknown>)
+      : {};
+  const sp =
+    agy.systemPrompt && typeof agy.systemPrompt === "object"
+      ? (agy.systemPrompt as Record<string, unknown>)
+      : {};
+  const existing = typeof sp.append === "string" ? sp.append.trim() : "";
+  sp.append = existing ? `${existing}\n\n${addition}` : addition;
+  agy.systemPrompt = sp;
+  meta.antigravity = agy;
 }
 
 function collectSystemInstructions(
   fixes: readonly AcpFix[] | undefined,
-  session: Parameters<typeof getOrCreateSession>[1] extends string
-    ? ReturnType<typeof getOrCreateSession>
-    : never,
+  session: CachedSessionMetadata,
   context: OutboundContext,
 ): string[] {
   if (!fixes) return [];
@@ -134,6 +170,45 @@ function collectSystemInstructions(
     }
   }
   return instructions;
+}
+
+function applyNativeSystemPrompt(
+  msg: AcpStreamMessage,
+  systemPrompt: string | undefined,
+  context: OutboundContext,
+): void {
+  if (!("params" in msg) || !msg.params || typeof msg.params !== "object") return;
+  const params = msg.params as OutboundParams;
+  const placeholderSession: CachedSessionMetadata = {
+    sessionId: "",
+    lastConfigOptions: new Map(),
+    fixData: new Map(),
+  };
+  const instructions = collectSystemInstructions(context.fixes, placeholderSession, context);
+  const combined = formatNativeSystemAppend(systemPrompt, instructions);
+  if (combined) {
+    appendToNativeMeta(params, combined);
+  }
+  if ("id" in msg && msg.id !== null && msg.id !== undefined) {
+    const pending = context.sessionCache.pendingSessionMetadata.get(msg.id) ?? {};
+    pending.fixData ??= new Map();
+    pending.fixData.set("hasInjectedSystemContext", true);
+    recordPendingSessionMetadata(context.sessionCache, msg.id, pending);
+  }
+}
+
+function handleSessionNewOutbound(msg: AcpStreamMessage, context: OutboundContext): void {
+  const systemPrompt = extractSystemPrompt(msg);
+  if (context.sessionCache && nativeAppendSupport.get(context.sessionCache)) {
+    applyNativeSystemPrompt(msg, systemPrompt, context);
+    return;
+  }
+
+  if (!systemPrompt || !("id" in msg) || msg.id === null || msg.id === undefined) return;
+  const pending = context.sessionCache.pendingSessionMetadata.get(msg.id) ?? {};
+  pending.fixData ??= new Map();
+  pending.fixData.set("systemPrompt", systemPrompt);
+  recordPendingSessionMetadata(context.sessionCache, msg.id, pending);
 }
 
 function handleSessionPromptOutbound(msg: AcpStreamMessage, context: OutboundContext): void {
@@ -156,7 +231,14 @@ function handleSessionPromptOutbound(msg: AcpStreamMessage, context: OutboundCon
 export const missingSystemPromptFix: AcpFix = {
   name: "missing-system-prompt",
   description:
-    "Injects client-configured custom system prompts and instructions into session prompts",
+    "Maps client system prompts to native _meta.antigravity.systemPrompt.append (or falls back to prompt injection)",
+
+  onInbound(msg: AcpStreamMessage, context: InboundContext): AcpStreamMessage[] {
+    if (context.sessionCache && hasNativeAppendCapability(msg)) {
+      nativeAppendSupport.set(context.sessionCache, true);
+    }
+    return [msg];
+  },
 
   onOutbound(msg: AcpStreamMessage, context: OutboundContext): AcpStreamMessage {
     if (isMethod(msg, ACP_METHODS.SESSION_NEW)) {

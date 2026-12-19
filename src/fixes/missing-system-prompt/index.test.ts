@@ -160,6 +160,70 @@ describe("systemPromptFix", () => {
     const chunk2 = (prompt2 as { params: { prompt: Array<{ text: string }> } }).params.prompt[0]!;
     expect(chunk2.text).toBe("Second turn");
   });
+
+  it("maps _meta.systemPrompt and sibling instructions to native _meta.antigravity.systemPrompt.append when advertised", () => {
+    const mockFix: AcpFix = {
+      name: "fix-math",
+      getSystemInstructions: () => ["Use plain Unicode symbols."],
+    };
+
+    const context = {
+      ...createMockContext(),
+      fixes: [mockFix, systemPromptFix],
+    };
+
+    // Upstream initialize advertises native systemPrompt.append capability
+    systemPromptFix.onInbound?.(
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        result: {
+          agentCapabilities: {
+            _meta: { antigravity: { systemPrompt: { append: true } } },
+          },
+        },
+      } as unknown as AcpStreamMessage,
+      context,
+    );
+
+    const newMsg = {
+      jsonrpc: "2.0",
+      id: 20,
+      method: "session/new",
+      params: {
+        _meta: { systemPrompt: "You are a terse SRE." },
+      },
+    } as unknown as AcpStreamMessage;
+
+    systemPromptFix.onOutbound?.(newMsg, context);
+
+    const meta = (
+      newMsg as {
+        params: { _meta: { antigravity?: { systemPrompt?: { append?: string } } } };
+      }
+    ).params._meta;
+    expect(meta.antigravity?.systemPrompt?.append).toContain("- Use plain Unicode symbols.");
+    expect(meta.antigravity?.systemPrompt?.append).toContain("You are a terse SRE.");
+
+    // Turn 1 prompt must remain unpolluted because native append already carried the context
+    const session = getOrCreateSession(context.sessionCache, "s-native");
+    session.fixData = context.sessionCache.pendingSessionMetadata.get(20)?.fixData ?? new Map();
+
+    const promptMsg = {
+      jsonrpc: "2.0",
+      id: 21,
+      method: "session/prompt",
+      params: {
+        sessionId: "s-native",
+        prompt: [{ type: "text", text: "Hello" }],
+      },
+    } as unknown as AcpStreamMessage;
+
+    systemPromptFix.onOutbound?.(promptMsg, context);
+    const firstChunk = (promptMsg as { params: { prompt: Array<{ text: string }> } }).params
+      .prompt[0]!;
+    expect(firstChunk.text).toBe("Hello");
+  });
 });
 
 describe("formatSystemContext and stripSystemContext", () => {

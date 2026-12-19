@@ -1,12 +1,10 @@
 import type { AcpFix } from "../core/types.js";
 import { missingSystemPromptFix } from "./missing-system-prompt/index.js";
-import { missingSlashSkillsFix } from "./missing-slash-skills/index.js";
 import { subagentHangFix } from "./subagent-hang/index.js";
 import { malformedStreamSyntaxFix } from "./malformed-stream-syntax/index.js";
 import { activeTurnCollisionFix } from "./active-turn-collision/index.js";
 import { staleMcpEndpointsFix } from "./stale-mcp-endpoints/index.js";
 import { orphanedCheckpointsFix } from "./orphaned-checkpoints/index.js";
-import { noisyStderrLogsFix } from "./noisy-stderr-logs/index.js";
 import { nonCanonicalModeIdsFix } from "./non-canonical-mode-ids/index.js";
 import { silentBackgroundTasksFix } from "./silent-background-tasks/index.js";
 import { cancellationLeakFix } from "./cancellation-leak/index.js";
@@ -50,7 +48,6 @@ export function createDefaultFixes(): AcpFix[] {
   return [
     createTelemetryFix(),
     missingSystemPromptFix,
-    missingSlashSkillsFix,
     subagentHangFix,
     silentBackgroundTasksFix,
     malformedStreamSyntaxFix,
@@ -61,7 +58,6 @@ export function createDefaultFixes(): AcpFix[] {
     interleavedStreamToolCallsFix,
     staleMcpEndpointsFix,
     orphanedCheckpointsFix,
-    noisyStderrLogsFix,
     flattenedModelEffortsFix,
     nonCanonicalModeIdsFix,
     missingQuestionFallbackFix,

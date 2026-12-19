@@ -25,6 +25,21 @@ interface SessionUpdateMessage {
   [key: string]: unknown;
 }
 
+function isAvailableCommandsUpdate(m: unknown): boolean {
+  const msg = m as SessionUpdateMessage;
+  return (
+    msg.method === "session/update" &&
+    (msg.params?.update?.sessionUpdate === "available_commands_update" ||
+      Boolean(msg.params?.update?.availableCommands))
+  );
+}
+
+function extractCommandNames(msg: unknown): string[] {
+  const update = (msg as SessionUpdateMessage).params?.update;
+  const list = update?.availableCommands ?? update?.available_commands_update ?? [];
+  return list.map((c) => c.name ?? "").filter(Boolean);
+}
+
 describe("missing-slash-skills e2e", () => {
   const activeClients: AcpTestClient[] = [];
 
@@ -37,7 +52,7 @@ describe("missing-slash-skills e2e", () => {
     }
   });
 
-  it("problem: raw agy omits custom workspace SKILL.md commands in available_commands_update", async () => {
+  it("verified: raw agy binary natively discovers workspace SKILL.md commands in available_commands_update in ACP >= 1.5.29", async () => {
     const testDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-skills-raw-"));
     const skillDir = path.join(testDir, ".agents", "skills", "deploy");
     fs.mkdirSync(skillDir, { recursive: true });
@@ -51,26 +66,15 @@ describe("missing-slash-skills e2e", () => {
     await rawClient.initialize();
     await rawClient.newSession({ cwd: testDir });
 
-    const rawCommands = (rawClient.allMessages() as unknown as SessionUpdateMessage[])
-      .filter(
-        (m) =>
-          m.method === "session/update" &&
-          (m.params?.update?.sessionUpdate === "available_commands_update" ||
-            m.params?.update?.available_commands_update ||
-            m.params?.update?.availableCommands),
-      )
-      .flatMap(
-        (m) =>
-          m.params?.update?.availableCommands ?? m.params?.update?.available_commands_update ?? [],
-      );
+    const cmdUpdate = await rawClient.nextMatching(isAvailableCommandsUpdate, 15000);
+    const names = extractCommandNames(cmdUpdate);
 
-    const rawHasDeploy = rawCommands.some((c) => c.name === "deploy" || c.name === "/deploy");
-    expect(rawHasDeploy).toBe(false);
+    expect(names.some((n) => n === "deploy" || n === "/deploy")).toBe(true);
     await rawClient.close();
     fs.rmSync(testDir, { recursive: true, force: true });
   });
 
-  it("solution: wrapped connector discovers workspace skills and augments available_commands_update", async () => {
+  it("solution: wrapped connector passes through native workspace skill commands cleanly", async () => {
     const testDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-skills-wrapped-"));
     const skillDir = path.join(testDir, ".agents", "skills", "deploy");
     fs.mkdirSync(skillDir, { recursive: true });
@@ -84,23 +88,10 @@ describe("missing-slash-skills e2e", () => {
     await wrappedClient.initialize();
     await wrappedClient.newSession({ cwd: testDir });
 
-    const wrappedCommands = (wrappedClient.allMessages() as unknown as SessionUpdateMessage[])
-      .filter(
-        (m) =>
-          m.method === "session/update" &&
-          (m.params?.update?.sessionUpdate === "available_commands_update" ||
-            m.params?.update?.available_commands_update ||
-            m.params?.update?.availableCommands),
-      )
-      .flatMap(
-        (m) =>
-          m.params?.update?.availableCommands ?? m.params?.update?.available_commands_update ?? [],
-      );
+    const cmdUpdate = await wrappedClient.nextMatching(isAvailableCommandsUpdate, 15000);
+    const names = extractCommandNames(cmdUpdate);
 
-    const wrappedHasDeploy = wrappedCommands.some(
-      (c) => c.name === "deploy" || c.name === "/deploy",
-    );
-    expect(wrappedHasDeploy).toBe(true);
+    expect(names.some((n) => n === "deploy" || n === "/deploy")).toBe(true);
     await wrappedClient.close();
     fs.rmSync(testDir, { recursive: true, force: true });
   });

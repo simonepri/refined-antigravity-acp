@@ -413,4 +413,98 @@ describe("premature-turn-stop reproduction and verification", () => {
     expect(result).toEqual([normalResult]);
     expect(writtenToChild).toHaveLength(0);
   });
+
+  it("solution: restores session.activePromptId during continuation and swallows late continue response after cancel", async () => {
+    const fix = createPrematureTurnStopFix();
+    const context = createMockContext();
+    const session = { sessionId, activePromptId: 808 as string | number | undefined };
+    context.session = session as typeof context.session;
+    const writtenToChild: AcpStreamMessage[] = [];
+    context.writeToChild = vi.fn().mockImplementation(async (msg) => {
+      writtenToChild.push(msg);
+    });
+
+    await fix.onOutbound?.(
+      {
+        jsonrpc: "2.0",
+        id: 808,
+        method: ACP_METHODS.SESSION_PROMPT,
+        params: { sessionId, prompt: [{ type: "text", text: "Deploy" }] },
+      } as unknown as AcpStreamMessage,
+      context,
+    );
+    await fix.onInbound?.(makeToolCall(sessionId, "call_808", "Step 1"), context);
+
+    // Simulate cancellation-leak clearing activePromptId before premature-turn-stop runs
+    session.activePromptId = undefined;
+    const intercepted = await fix.onInbound?.(
+      makePromptResult(808, STOP_REASONS.END_TURN),
+      context,
+    );
+    expect(intercepted).toEqual([]);
+    expect(session.activePromptId).toBe(808);
+
+    const continuationId = (writtenToChild[0] as unknown as { id: string }).id;
+
+    // User cancels while continuation prompt is in flight
+    await fix.onOutbound?.(
+      {
+        jsonrpc: "2.0",
+        method: ACP_METHODS.SESSION_CANCEL,
+        params: { sessionId },
+      } as unknown as AcpStreamMessage,
+      context,
+    );
+
+    // Late response to the orphaned continuation prompt must be swallowed, not leaked
+    const lateReply = await fix.onInbound?.(
+      makePromptResult(continuationId, STOP_REASONS.CANCELLED),
+      context,
+    );
+    expect(lateReply).toEqual([]);
+  });
+
+  it("solution: remaps cancelled and error continuation responses back to original prompt ID", async () => {
+    for (const reply of [
+      makePromptResult("PLACEHOLDER", STOP_REASONS.CANCELLED),
+      {
+        jsonrpc: "2.0" as const,
+        id: "PLACEHOLDER",
+        error: { code: -32000, message: "Upstream failure" },
+      },
+    ]) {
+      const fix = createPrematureTurnStopFix();
+      const context = createMockContext();
+      const session = { sessionId, activePromptId: 909 as string | number | undefined };
+      context.session = session as typeof context.session;
+      const writtenToChild: AcpStreamMessage[] = [];
+      context.writeToChild = vi.fn().mockImplementation(async (msg) => {
+        writtenToChild.push(msg);
+      });
+
+      await fix.onOutbound?.(
+        {
+          jsonrpc: "2.0",
+          id: 909,
+          method: ACP_METHODS.SESSION_PROMPT,
+          params: { sessionId, prompt: [{ type: "text", text: "Run task" }] },
+        } as unknown as AcpStreamMessage,
+        context,
+      );
+      await fix.onInbound?.(makeToolCall(sessionId, "call_909", "Step 1"), context);
+      session.activePromptId = undefined;
+      expect(await fix.onInbound?.(makePromptResult(909, STOP_REASONS.END_TURN), context)).toEqual(
+        [],
+      );
+
+      const continuationId = (writtenToChild[0] as unknown as { id: string }).id;
+      const remapped = await fix.onInbound?.(
+        { ...reply, id: continuationId } as AcpStreamMessage,
+        context,
+      );
+      expect(remapped).toHaveLength(1);
+      expect(remapped?.[0]).toMatchObject({ id: 909 });
+      expect(session.activePromptId).toBeUndefined();
+    }
+  });
 });

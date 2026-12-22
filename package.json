@@ -75,7 +75,7 @@
     "ajv": "^8.20.0",
     "ajv-formats": "^3.0.1",
     "fallow": "^3.59.1",
-    "oxfmt": "^0.83.0",
+    "oxfmt": "^0.84.0",
     "oxlint": "^1.98.0",
     "publint": "^0.3.24",
     "typescript": "^7.1.2",

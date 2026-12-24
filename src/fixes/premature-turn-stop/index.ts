@@ -17,6 +17,7 @@ import {
   ACP_METHODS,
   SESSION_UPDATES,
   STOP_REASONS,
+  isJsonRpcResponse,
   isMethod,
   type AcpFix,
   type AcpStreamMessage,
@@ -57,6 +58,7 @@ interface SessionTurnState {
 export class PrematureTurnStopTracker {
   private readonly sessions = new Map<string, SessionTurnState>();
   private readonly promptIdToSessionId = new Map<string | number, string>();
+  private readonly orphanedContinuationIds = new Set<string | number>();
 
   private getOrCreate(sessionId: string): SessionTurnState {
     let state = this.sessions.get(sessionId);
@@ -153,13 +155,20 @@ export class PrematureTurnStopTracker {
     return this.sessions.get(sessionId)?.activePromptId;
   }
 
-  clearSession(sessionId: string): void {
+  consumeOrphanedContinuation(promptId: string | number): boolean {
+    return this.orphanedContinuationIds.delete(promptId);
+  }
+
+  clearSession(sessionId: string, orphanContinuation = false): void {
     const s = this.sessions.get(sessionId);
     if (s) {
       if (s.activePromptId !== undefined && s.activePromptId !== null) {
         this.promptIdToSessionId.delete(s.activePromptId);
       }
       if (s.continuationPromptId !== undefined) {
+        if (orphanContinuation) {
+          this.orphanedContinuationIds.add(s.continuationPromptId);
+        }
         this.promptIdToSessionId.delete(s.continuationPromptId);
       }
     }
@@ -169,6 +178,7 @@ export class PrematureTurnStopTracker {
   clear(): void {
     this.sessions.clear();
     this.promptIdToSessionId.clear();
+    this.orphanedContinuationIds.clear();
   }
 }
 
@@ -191,6 +201,13 @@ async function dispatchContinuationPrompt(
   const continuationPromptId = `continue_${sessionId}_${Date.now()}`;
   tracker.setContinuationPromptId(sessionId, continuationPromptId);
 
+  // cancellation-leak clears session.activePromptId when the original end_turn passes through
+  // before this fix runs; restore it so a Stop during continuation still settles the client prompt.
+  const originalPromptId = tracker.getActivePromptId(sessionId);
+  if (context.session && originalPromptId !== undefined && originalPromptId !== null) {
+    context.session.activePromptId = originalPromptId;
+  }
+
   try {
     await context.writeToChild({
       jsonrpc: "2.0",
@@ -203,6 +220,10 @@ async function dispatchContinuationPrompt(
     } as unknown as AcpStreamMessage);
     return true;
   } catch (err) {
+    tracker.clearContinuationPrompt(sessionId);
+    if (context.session && context.session.activePromptId === originalPromptId) {
+      context.session.activePromptId = undefined;
+    }
     console.error(`[refined-antigravity-acp] Failed to send automated continuation prompt:`, err);
     return false;
   }
@@ -242,14 +263,38 @@ function handleContinuationResponse(
   promptId: string | number | null | undefined,
   sessionId: string,
   tracker: PrematureTurnStopTracker,
+  context: InboundContext,
 ): AcpStreamMessage[] | null {
   const continuationPromptId = tracker.getContinuationPromptId(sessionId);
   if (continuationPromptId !== undefined && promptId === continuationPromptId) {
     const originalPromptId = tracker.getActivePromptId(sessionId);
     tracker.clearContinuationPrompt(sessionId);
+    if (context.session && context.session.activePromptId === originalPromptId) {
+      context.session.activePromptId = undefined;
+    }
     return [{ ...msg, id: originalPromptId ?? null }];
   }
   return null;
+}
+
+function isCancelledPromptResponse(msg: AcpStreamMessage): boolean {
+  if (!("result" in msg)) return false;
+  const stopReason = (msg.result as Record<string, unknown> | null)?.stopReason;
+  return stopReason === STOP_REASONS.CANCELLED || stopReason === "cancelled";
+}
+
+function handleTerminalResponse(
+  msg: AcpStreamMessage,
+  promptId: string | number | null | undefined,
+  sessionId: string,
+  tracker: PrematureTurnStopTracker,
+  context: InboundContext,
+): AcpStreamMessage[] | null {
+  const remapped = handleContinuationResponse(msg, promptId, sessionId, tracker, context);
+  if (remapped || isCancelledPromptResponse(msg)) {
+    tracker.clearSession(sessionId);
+  }
+  return remapped;
 }
 
 async function handlePromptResult(
@@ -259,25 +304,22 @@ async function handlePromptResult(
   context: InboundContext,
   options: PrematureTurnStopOptions,
 ): Promise<AcpStreamMessage[] | null> {
-  if (!("result" in msg)) return null;
+  if (!isJsonRpcResponse(msg)) return null;
 
-  const promptId = (msg as { id?: string | number | null }).id;
-  const res = msg.result as Record<string, unknown> | null;
-  const stopReason = res?.stopReason;
-
-  if (stopReason === STOP_REASONS.CANCELLED || stopReason === "cancelled") {
-    tracker.clearSession(sessionId);
-    return null;
+  const promptId = msg.id;
+  if ("error" in msg || isCancelledPromptResponse(msg)) {
+    return handleTerminalResponse(msg, promptId, sessionId, tracker, context);
   }
 
   const maxContinuations = options.maxContinuations ?? 2;
+  const stopReason = (msg.result as Record<string, unknown> | null)?.stopReason;
   const isEndTurn = stopReason === STOP_REASONS.END_TURN || stopReason === "endTurn";
   if (isEndTurn && tracker.isPrematureStop(sessionId, promptId, maxContinuations)) {
     const dispatched = await dispatchContinuationPrompt(sessionId, tracker, context);
     if (dispatched) return [];
   }
 
-  return handleContinuationResponse(msg, promptId, sessionId, tracker);
+  return handleContinuationResponse(msg, promptId, sessionId, tracker, context);
 }
 
 export function createPrematureTurnStopFix(options: PrematureTurnStopOptions = {}): AcpFix {
@@ -306,13 +348,17 @@ export function createPrematureTurnStopFix(options: PrematureTurnStopOptions = {
         isMethod(msg, ACP_METHODS.SESSION_CLOSE) ||
         isMethod(msg, ACP_METHODS.SESSION_DELETE)
       ) {
-        tracker.clearSession(sessionId);
+        tracker.clearSession(sessionId, true);
       }
 
       return msg;
     },
 
     async onInbound(msg: AcpStreamMessage, context: InboundContext) {
+      if (isJsonRpcResponse(msg) && tracker.consumeOrphanedContinuation(msg.id)) {
+        return [];
+      }
+
       const sessionId = resolveSessionId(msg, tracker);
       if (!sessionId) return [msg];
 

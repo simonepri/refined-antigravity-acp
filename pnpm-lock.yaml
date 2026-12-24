@@ -187,7 +187,7 @@ importers:
     devDependencies:
       '@agentclientprotocol/sdk':
         specifier: ^2.15.0
-        version: 2.15.0(zod@4.6.5)
+        version: 2.16.1(zod@4.6.5)
       '@sysid/mmdlint':
         specifier: ^0.2.0
         version: 0.2.0
@@ -221,8 +221,8 @@ importers:
 
 packages:
 
-  '@agentclientprotocol/sdk@2.15.0':
-    resolution: {integrity: sha512-mB6TH8bRutv8sIO6/nfUzPbTGU+8wYgrK/YCl77CZppBw+LJngYIWVqho5W5ZdkUc7gApjw973HrRIAwfu6Cbg==}
+  '@agentclientprotocol/sdk@2.16.1':
+    resolution: {integrity: sha512-3+rJtBJ5DIKW6pqMV1Ny1rLi3SNlnOrvOZleS5TzFHpj/kvzqhrqIjW6duuroxxy0Wluiykw6uOM487Qda78QA==}
     peerDependencies:
       '@modelcontextprotocol/server': ^2.4.0
       zod: ^3.25.76 || ^4.0.0
@@ -1673,7 +1673,7 @@ packages:
 
 snapshots:
 
-  '@agentclientprotocol/sdk@2.15.0(zod@4.6.5)':
+  '@agentclientprotocol/sdk@2.16.1(zod@4.6.5)':
     dependencies:
       zod: 4.6.5
 

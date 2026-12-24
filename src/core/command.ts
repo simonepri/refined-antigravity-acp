@@ -3,11 +3,11 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 
-export const DEFAULT_AGY_VERSION = "1.5.32";
+export const DEFAULT_AGY_VERSION = "1.6.2";
 export const ACP_REGISTRY_URL =
   "https://raw.githubusercontent.com/agentclientprotocol/registry/main/antigravity-acp/agent.json";
 
-const DEFAULT_CLI_BUILD_ID = "6473668667244544";
+const DEFAULT_CLI_BUILD_ID = "5702762789470208";
 
 const REGISTRY_PLATFORM_KEYS: Readonly<Record<string, string>> = {
   "darwin-arm64": "darwin-aarch64",
@@ -168,7 +168,7 @@ function getDefaultBinaryName(platformKey: string, legacy = false): string {
 }
 
 async function downloadFile(url: string, destPath: string): Promise<void> {
-  const res = await fetch(url, { signal: AbortSignal.timeout(60000) });
+  const res = await fetch(url, { signal: AbortSignal.timeout(300000) });
   if (!res.ok || !res.body) {
     throw new Error(`Failed to download Antigravity ACP binary: HTTP ${res.status}`);
   }

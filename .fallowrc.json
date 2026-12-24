@@ -4,10 +4,10 @@
   "rules": {
     "boundary-violation": "off",
     "policy-violation": "off",
-    "unused-exports": "off",
-    "unused-class-members": "off",
-    "unused-dependencies": "off",
-    "dev-dependencies-in-production": "off",
-    "duplicate-export-aliases": "off"
+    "unused-export": "off",
+    "unused-class-member": "off",
+    "unused-dependency": "off",
+    "dev-dependency-in-production": "off",
+    "duplicate-export-alias": "off"
   }
 }

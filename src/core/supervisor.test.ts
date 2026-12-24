@@ -92,6 +92,31 @@ function createMockChild(): {
   return { child, stdout, stderr, stdin, emitClose };
 }
 
+interface InternalRequest {
+  id?: string | number;
+  method?: string;
+  params?: Record<string, unknown>;
+}
+
+function captureInternalRequests(
+  supervisor: ProcessSupervisor,
+  child: ChildProcess,
+): InternalRequest[] {
+  const requests: InternalRequest[] = [];
+  child.stdin?.on("data", (chunk: Buffer) => {
+    for (const line of chunk.toString("utf-8").split("\n").filter(Boolean)) {
+      const msg = JSON.parse(line) as InternalRequest;
+      requests.push(msg);
+      if (msg.id !== undefined) {
+        void supervisor.handleStdoutLine(
+          JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }),
+        );
+      }
+    }
+  });
+  return requests;
+}
+
 describe("ProcessSupervisor", () => {
   it("solution: suppresses all inbound notifications while isRecycling is active", async () => {
     const { child } = createMockChild();
@@ -228,6 +253,83 @@ describe("ProcessSupervisor", () => {
     expect(forwarded).toHaveLength(0);
 
     await reader.cancel();
+    supervisor.close();
+  });
+
+  it("solution: triggerRecycle replays mcpServers and cwd cached from session/resume", async () => {
+    const { child: initialChild } = createMockChild();
+    const { child: recycledChild } = createMockChild();
+    const mcpServers = [
+      { name: "test-mcp", type: "http", url: "http://127.0.0.1:4321/mcp", headers: [] },
+    ];
+    const supervisor = new ProcessSupervisor({
+      cmd: "mock-agy",
+      args: [],
+      initialChild,
+      pipeline: new AcpPipeline([]),
+      spawnProcess: () => recycledChild,
+    });
+    const internalRequests = captureInternalRequests(supervisor, recycledChild);
+
+    await supervisor.handleOutbound({
+      jsonrpc: "2.0",
+      id: 1,
+      method: ACP_METHODS.SESSION_RESUME,
+      params: { sessionId: "session-resume", cwd: "/tmp/project", mcpServers },
+    } as unknown as AcpStreamMessage);
+
+    const session = getOrCreateSession(supervisor.sessionCache, "session-resume");
+    expect(session.cwd).toBe("/tmp/project");
+    expect(session.mcpServers).toEqual(mcpServers);
+
+    await supervisor.triggerRecycle(session);
+
+    const replayedLoad = internalRequests.find((r) => r.method === ACP_METHODS.SESSION_LOAD);
+    expect(replayedLoad?.params).toMatchObject({
+      sessionId: "session-resume",
+      cwd: "/tmp/project",
+      mcpServers,
+    });
+    supervisor.close();
+  });
+
+  it("solution: triggerRecycle replays mcpServers and cwd cached from session/fork", async () => {
+    const { child: initialChild } = createMockChild();
+    const { child: recycledChild } = createMockChild();
+    const mcpServers = [
+      { name: "test-mcp", type: "http", url: "http://127.0.0.1:4321/mcp", headers: [] },
+    ];
+    const supervisor = new ProcessSupervisor({
+      cmd: "mock-agy",
+      args: [],
+      initialChild,
+      pipeline: new AcpPipeline([]),
+      spawnProcess: () => recycledChild,
+    });
+    const internalRequests = captureInternalRequests(supervisor, recycledChild);
+
+    await supervisor.handleOutbound({
+      jsonrpc: "2.0",
+      id: 2,
+      method: ACP_METHODS.SESSION_FORK,
+      params: { sessionId: "source-session", cwd: "/tmp/project", mcpServers },
+    } as unknown as AcpStreamMessage);
+    await supervisor.handleStdoutLine(
+      JSON.stringify({ jsonrpc: "2.0", id: 2, result: { sessionId: "session-fork" } }),
+    );
+
+    const session = getOrCreateSession(supervisor.sessionCache, "session-fork");
+    expect(session.cwd).toBe("/tmp/project");
+    expect(session.mcpServers).toEqual(mcpServers);
+
+    await supervisor.triggerRecycle(session);
+
+    const replayedLoad = internalRequests.find((r) => r.method === ACP_METHODS.SESSION_LOAD);
+    expect(replayedLoad?.params).toMatchObject({
+      sessionId: "session-fork",
+      cwd: "/tmp/project",
+      mcpServers,
+    });
     supervisor.close();
   });
 

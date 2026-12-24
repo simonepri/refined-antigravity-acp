@@ -464,7 +464,7 @@ export class ProcessSupervisor implements CoreContext {
     recordPendingSessionMetadata(this.sessionCache, msg.id, pending);
   }
 
-  private recordOutboundSessionLoad(msg: AcpStreamMessage): void {
+  private recordOutboundSessionRestore(msg: AcpStreamMessage): void {
     const p = (
       msg as {
         params?: {
@@ -540,7 +540,9 @@ export class ProcessSupervisor implements CoreContext {
         this.sessionCache.cachedInitializeParams = (m as { params?: unknown }).params;
       },
       [ACP_METHODS.SESSION_NEW]: (m) => this.recordOutboundSessionNew(m),
-      [ACP_METHODS.SESSION_LOAD]: (m) => this.recordOutboundSessionLoad(m),
+      [ACP_METHODS.SESSION_LOAD]: (m) => this.recordOutboundSessionRestore(m),
+      [ACP_METHODS.SESSION_RESUME]: (m) => this.recordOutboundSessionRestore(m),
+      [ACP_METHODS.SESSION_FORK]: (m) => this.recordOutboundSessionNew(m),
       [ACP_METHODS.SESSION_PROMPT]: (m) => this.recordOutboundPrompt(m),
       [ACP_METHODS.SESSION_CANCEL]: (m) => this.recordOutboundCancel(m),
       [ACP_METHODS.SESSION_SET_MODE]: (m) => this.recordOutboundSetMode(m),

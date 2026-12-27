@@ -641,4 +641,214 @@ describe("silent-background-tasks e2e", () => {
     await reader.cancel();
     supervisor.close();
   });
+
+  it("solution: unwinds synthetically settled prompt before follow-up prompt and flushes orphaned mid-turn view_file", async () => {
+    const { child, stdin } = createMockChild();
+    const forwarded: AcpStreamMessage[] = [];
+    const sentToChild: AcpStreamMessage[] = [];
+
+    stdin.on("data", (chunk: Buffer) => {
+      for (const line of chunk.toString().split("\n")) {
+        if (!line.trim()) continue;
+        sentToChild.push(JSON.parse(line) as AcpStreamMessage);
+      }
+    });
+
+    const supervisor = new ProcessSupervisor({
+      cmd: "mock-agy",
+      args: [],
+      initialChild: child,
+      pipeline: new AcpPipeline(createDefaultFixes()),
+    });
+
+    const streams = supervisor.createStreams();
+    const reader = streams.readable.getReader();
+    void (async () => {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) forwarded.push(value);
+      }
+    })();
+
+    const sessionId = "sess-followup-after-synthetic";
+
+    // 1. Turn 1 launches subagent, prints status update, emits usage_update -> synthetically settles P1
+    await supervisor.handleOutbound({
+      jsonrpc: "2.0",
+      id: 801,
+      method: ACP_METHODS.SESSION_PROMPT,
+      params: { sessionId, prompt: [{ type: "text", text: "Status?" }] },
+    } as unknown as AcpStreamMessage);
+
+    await supervisor.handleStdoutLine(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        method: ACP_METHODS.SESSION_UPDATE,
+        params: {
+          sessionId,
+          update: {
+            sessionUpdate: SESSION_UPDATES.TOOL_CALL,
+            toolCallId: "call_sub_5493",
+            name: "invoke_subagent",
+            status: "completed",
+            rawInput: { Subagents: [{ Role: "Rebase & merge PR #5493", TypeName: "self" }] },
+          },
+        },
+      }),
+    );
+
+    await supervisor.handleStdoutLine(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        method: ACP_METHODS.SESSION_UPDATE,
+        params: {
+          sessionId,
+          update: {
+            sessionUpdate: SESSION_UPDATES.AGENT_MESSAGE_CHUNK,
+            content: { type: "text", text: "I'll ping you once #5493 merges." },
+          },
+        },
+      }),
+    );
+
+    await supervisor.handleStdoutLine(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        method: ACP_METHODS.SESSION_UPDATE,
+        params: {
+          sessionId,
+          update: { sessionUpdate: SESSION_UPDATES.USAGE_UPDATE, used: 1000, size: 100000 },
+        },
+      }),
+    );
+
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(forwarded).toContainEqual({
+      jsonrpc: "2.0",
+      id: 801,
+      result: { stopReason: "end_turn" },
+    });
+
+    // 2. User sends follow-up Turn 2 while upstream P1 is still open -> proxy cancels P1 first
+    const p2Promise = supervisor.handleOutbound({
+      jsonrpc: "2.0",
+      id: 802,
+      method: ACP_METHODS.SESSION_PROMPT,
+      params: { sessionId, prompt: [{ type: "text", text: "What's missing in 5493?" }] },
+    } as unknown as AcpStreamMessage);
+
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(sentToChild).toContainEqual({
+      jsonrpc: "2.0",
+      method: ACP_METHODS.SESSION_CANCEL,
+      params: { sessionId },
+    });
+    // P2 must not be written before P1 unwinds
+    expect(sentToChild.some((m) => "id" in m && m.id === 802)).toBe(false);
+
+    // 3. Upstream finishes unwinding P1 -> P2 is now forwarded cleanly
+    await supervisor.handleStdoutLine(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 801,
+        result: { stopReason: "cancelled" },
+      }),
+    );
+    await p2Promise;
+    expect(sentToChild.some((m) => "id" in m && m.id === 802)).toBe(true);
+
+    // 4. During P2: earlier assistant chunk + usage_update, then orphaned view_file, then final summary + usage_update
+    await supervisor.handleStdoutLine(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        method: ACP_METHODS.SESSION_UPDATE,
+        params: {
+          sessionId,
+          update: {
+            sessionUpdate: SESSION_UPDATES.AGENT_MESSAGE_CHUNK,
+            content: { type: "text", text: "Checking logs..." },
+          },
+        },
+      }),
+    );
+    await supervisor.handleStdoutLine(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        method: ACP_METHODS.SESSION_UPDATE,
+        params: {
+          sessionId,
+          update: { sessionUpdate: SESSION_UPDATES.USAGE_UPDATE, used: 1100, size: 100000 },
+        },
+      }),
+    );
+    await supervisor.handleStdoutLine(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        method: ACP_METHODS.SESSION_UPDATE,
+        params: {
+          sessionId,
+          update: {
+            sessionUpdate: SESSION_UPDATES.TOOL_CALL,
+            toolCallId: "call_orphan_read",
+            name: "view_file",
+            status: "in_progress",
+          },
+        },
+      }),
+    );
+    await supervisor.handleStdoutLine(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        method: ACP_METHODS.SESSION_UPDATE,
+        params: {
+          sessionId,
+          update: {
+            sessionUpdate: SESSION_UPDATES.AGENT_MESSAGE_CHUNK,
+            content: { type: "text", text: "Teardown completed cleanly." },
+          },
+        },
+      }),
+    );
+    await supervisor.handleStdoutLine(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        method: ACP_METHODS.SESSION_UPDATE,
+        params: {
+          sessionId,
+          update: { sessionUpdate: SESSION_UPDATES.USAGE_UPDATE, used: 1200, size: 100000 },
+        },
+      }),
+    );
+
+    await new Promise((resolve) => setTimeout(resolve, 100));
+
+    // Orphaned view_file must have been auto-completed by dangling-tool-calls
+    expect(forwarded).toContainEqual({
+      jsonrpc: "2.0",
+      method: ACP_METHODS.SESSION_UPDATE,
+      params: {
+        sessionId,
+        update: {
+          sessionUpdate: SESSION_UPDATES.TOOL_CALL_UPDATE,
+          toolCallId: "call_orphan_read",
+          status: "completed",
+        },
+      },
+    });
+
+    // P2 must settle cleanly instead of spinning forever
+    expect(forwarded).toContainEqual({
+      jsonrpc: "2.0",
+      id: 802,
+      result: { stopReason: "end_turn" },
+    });
+
+    // P1's late cancelled response must NEVER have leaked to the client
+    const p1Responses = forwarded.filter((m) => "id" in m && m.id === 801);
+    expect(p1Responses).toHaveLength(1);
+
+    await reader.cancel();
+    supervisor.close();
+  });
 });

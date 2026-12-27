@@ -1189,6 +1189,278 @@ describe("prompt settlement during background tasks", () => {
     fix.dispose?.();
   });
 
+  it("unwinds a synthetically settled upstream prompt via session/cancel before forwarding a follow-up prompt", async () => {
+    const fix = createBackgroundTasksFix({ cancelUnwindTimeoutMs: 200 });
+    const sessionId = "sess_unwind_cancel";
+    const forwarded: AcpStreamMessage[] = [];
+    const writtenToChild: AcpStreamMessage[] = [];
+    let recycled = false;
+
+    const ctx = {
+      ...dummyInboundContext,
+      forwardInbound: (msg: AcpStreamMessage) => forwarded.push(msg),
+      writeToChild: async (msg: AcpStreamMessage) => {
+        writtenToChild.push(msg);
+      },
+      triggerRecycle: async () => {
+        recycled = true;
+      },
+    };
+
+    // 1. P1 launches subagent, emits assistant message + usage_update -> synthetically settles P1
+    fix.tracker.recordSubagents(sessionId, [{ role: "Rebase PR", typeName: "self" }]);
+    fix.tracker.setWaiting(sessionId, true);
+    await fix.onOutbound?.(
+      {
+        jsonrpc: "2.0",
+        id: 501,
+        method: "session/prompt",
+        params: { sessionId, prompt: [{ type: "text", text: "Status?" }] },
+      } as unknown as AcpStreamMessage,
+      ctx as unknown as OutboundContext,
+    );
+    await fix.onInbound?.(
+      {
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "Waiting on subagent." },
+          },
+        },
+      } as unknown as AcpStreamMessage,
+      ctx,
+    );
+    await fix.onInbound?.(
+      {
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: { sessionId, update: { sessionUpdate: "usage_update", used: 100, size: 1000 } },
+      } as unknown as AcpStreamMessage,
+      ctx,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    expect(forwarded).toContainEqual({
+      jsonrpc: "2.0",
+      id: 501,
+      result: { stopReason: "end_turn" },
+    });
+
+    // 2. Client sends P2 while P1 is still open upstream
+    const p2Msg = {
+      jsonrpc: "2.0",
+      id: 502,
+      method: "session/prompt",
+      params: { sessionId, prompt: [{ type: "text", text: "What's missing in 5493?" }] },
+    } as unknown as AcpStreamMessage;
+    const p2Promise = Promise.resolve(fix.onOutbound?.(p2Msg, ctx as unknown as OutboundContext));
+
+    // Wait briefly so session/cancel is written to child
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    expect(writtenToChild).toContainEqual({
+      jsonrpc: "2.0",
+      method: "session/cancel",
+      params: { sessionId },
+    });
+
+    // Stale prose chunk during unwind should be dropped, tool_call_update preserved
+    const droppedChunk = await fix.onInbound?.(
+      {
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "trailing P1 chunk" },
+          },
+        },
+      } as unknown as AcpStreamMessage,
+      ctx,
+    );
+    expect(droppedChunk).toEqual([]);
+
+    // 3. Upstream unwinds P1 with cancelled response -> silently dropped and unblocks P2
+    const p1Late = await fix.onInbound?.(
+      {
+        jsonrpc: "2.0",
+        id: 501,
+        result: { stopReason: "cancelled" },
+      } as unknown as AcpStreamMessage,
+      ctx,
+    );
+    expect(p1Late).toEqual([]);
+
+    const out = await p2Promise;
+    expect(out).toBe(p2Msg);
+    expect(recycled).toBe(false);
+    fix.dispose?.();
+  });
+
+  it("recycles upstream when a synthetically settled prompt fails to unwind before a follow-up prompt", async () => {
+    const fix = createBackgroundTasksFix({ cancelUnwindTimeoutMs: 40 });
+    const sessionId = "sess_unwind_recycle";
+    const forwarded: AcpStreamMessage[] = [];
+    const writtenToChild: AcpStreamMessage[] = [];
+    const recycledSessions: string[] = [];
+
+    const ctx = {
+      ...dummyInboundContext,
+      sessionCache: {
+        sessions: new Map(),
+        pendingSessionMetadata: new Map(),
+        pendingRequestSessions: new Map(),
+      },
+      forwardInbound: (msg: AcpStreamMessage) => forwarded.push(msg),
+      writeToChild: async (msg: AcpStreamMessage) => {
+        writtenToChild.push(msg);
+      },
+      triggerRecycle: async (session: { sessionId: string }) => {
+        recycledSessions.push(session.sessionId);
+      },
+    };
+
+    fix.tracker.recordSubagents(sessionId, [{ role: "Stuck Worker", typeName: "self" }]);
+    fix.tracker.setWaiting(sessionId, true);
+    await fix.onOutbound?.(
+      {
+        jsonrpc: "2.0",
+        id: 601,
+        method: "session/prompt",
+        params: { sessionId, prompt: [] },
+      } as unknown as AcpStreamMessage,
+      ctx as unknown as OutboundContext,
+    );
+    await fix.onInbound?.(
+      {
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "Ready?" },
+          },
+        },
+      } as unknown as AcpStreamMessage,
+      ctx,
+    );
+    await fix.onInbound?.(
+      {
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: { sessionId, update: { sessionUpdate: "usage_update", used: 100, size: 1000 } },
+      } as unknown as AcpStreamMessage,
+      ctx,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    expect(forwarded).toContainEqual({
+      jsonrpc: "2.0",
+      id: 601,
+      result: { stopReason: "end_turn" },
+    });
+
+    // Send P2 without upstream ever answering session/cancel for P1 -> must trigger recycle
+    const p2Msg = {
+      jsonrpc: "2.0",
+      id: 602,
+      method: "session/prompt",
+      params: { sessionId, prompt: [] },
+    } as unknown as AcpStreamMessage;
+    const out = await fix.onOutbound?.(p2Msg, ctx as unknown as OutboundContext);
+
+    expect(out).toBe(p2Msg);
+    expect(writtenToChild).toContainEqual({
+      jsonrpc: "2.0",
+      method: "session/cancel",
+      params: { sessionId },
+    });
+    expect(recycledSessions).toEqual([sessionId]);
+    fix.dispose?.();
+  });
+
+  it("clears stale in-flight tool calls when a new assistant message streams after usage_update so settlement is not wedged", async () => {
+    const fix = createBackgroundTasksFix();
+    const sessionId = "sess_stale_tool_settle";
+    const forwarded: AcpStreamMessage[] = [];
+    const ctx: InboundContext = {
+      ...dummyInboundContext,
+      forwardInbound: (msg: AcpStreamMessage) => forwarded.push(msg),
+    };
+
+    fix.tracker.recordSubagents(sessionId, [{ role: "Worker", typeName: "self" }]);
+    fix.tracker.setWaiting(sessionId, true);
+    fix.onOutbound?.(
+      {
+        jsonrpc: "2.0",
+        id: 701,
+        method: "session/prompt",
+        params: { sessionId, prompt: [] },
+      } as unknown as AcpStreamMessage,
+      ctx as unknown as OutboundContext,
+    );
+
+    // 1. Earlier step emits text + usage_update (while tool call is running so doesn't settle yet)
+    await fix.onInbound?.(
+      {
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId,
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: "call_orphan_view_file",
+            name: "view_file",
+          },
+        },
+      } as unknown as AcpStreamMessage,
+      ctx,
+    );
+    await fix.onInbound?.(
+      {
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: { sessionId, update: { sessionUpdate: "usage_update", used: 100, size: 1000 } },
+      } as unknown as AcpStreamMessage,
+      ctx,
+    );
+
+    // 2. Upstream omits tool_call_update(completed) for view_file and emits final summary + usage_update
+    await fix.onInbound?.(
+      {
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "Teardown completed cleanly." },
+          },
+        },
+      } as unknown as AcpStreamMessage,
+      ctx,
+    );
+    await fix.onInbound?.(
+      {
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: { sessionId, update: { sessionUpdate: "usage_update", used: 200, size: 1000 } },
+      } as unknown as AcpStreamMessage,
+      ctx,
+    );
+
+    await new Promise((resolve) => setTimeout(resolve, 80));
+
+    expect(forwarded).toContainEqual({
+      jsonrpc: "2.0",
+      id: 701,
+      result: { stopReason: "end_turn" },
+    });
+    fix.dispose?.();
+  });
+
   it("extracts concise actionable titles from subagent prompts", () => {
     expect(
       extractSubagentTitleFromPrompt(

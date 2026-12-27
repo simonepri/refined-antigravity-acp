@@ -222,6 +222,11 @@ function handleSessionUpdate(
     return [msg];
   }
 
+  if (kind === SESSION_UPDATES.USAGE_UPDATE) {
+    const flushed = buffer.clear(sessionId);
+    return [...flushed, msg];
+  }
+
   return handleTimelineUpdate(msg, update, sessionId, buffer);
 }
 

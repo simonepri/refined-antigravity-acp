@@ -31,13 +31,18 @@ import {
   getOrCreateSession,
 } from "../../core/session-cache.js";
 import { TELEMETRY_STATES, parseTrajectoryStateUpdate } from "../../core/telemetry.js";
+import { repairOrphanedCheckpoints } from "../orphaned-checkpoints/index.js";
 
 export const TOOL_INVOKE_SUBAGENT = "invoke_subagent";
 export const TOOL_SCHEDULE = "schedule";
 export const DEFAULT_WAITING_TASK_CONTENT = "Running background subagents and tasks";
+const DEFAULT_UNWIND_TIMEOUT_MS = 800;
+const DEFAULT_STREAM_IDLE_MS = 200;
 
 export interface BackgroundTasksOptions {
   dbPathResolver?: ((sessionId: string) => string) | undefined;
+  cancelUnwindTimeoutMs?: number | undefined;
+  streamIdleMs?: number | undefined;
 }
 
 export interface PlanEntry {
@@ -454,7 +459,16 @@ interface SessionPlanTracker {
   pendingPlan: PlanEntry[] | null;
   activePromptId?: string | number | undefined;
   hasAssistantMessage: boolean;
+  isStreaming: boolean;
+  lastChunkAt?: number | undefined;
   settlementTimer: NodeJS.Timeout | null;
+}
+
+interface UnsettledUpstreamPrompt {
+  promptId: string | number;
+  unwinding: boolean;
+  promise: Promise<void>;
+  resolve: () => void;
 }
 
 const MAX_TRACKED_SESSIONS = 100;
@@ -604,7 +618,13 @@ export class BackgroundTasksTracker {
   private readonly sessions = new Map<string, SessionPlanTracker>();
   private readonly promptIdToSessionId = new Map<string | number, string>();
   private readonly settledPromptIds = new Set<string | number>();
+  private readonly unsettledUpstreamPrompts = new Map<string, UnsettledUpstreamPrompt>();
+  private readonly streamIdleMs: number;
   private forwardInbound?: ((msg: AcpStreamMessage) => void) | undefined;
+
+  constructor(options?: Pick<BackgroundTasksOptions, "streamIdleMs">) {
+    this.streamIdleMs = options?.streamIdleMs ?? DEFAULT_STREAM_IDLE_MS;
+  }
 
   private getOrCreate(sessionId: string): SessionPlanTracker {
     let tracker = this.sessions.get(sessionId);
@@ -626,6 +646,8 @@ export class BackgroundTasksTracker {
         pendingPlan: null,
         activePromptId: undefined,
         hasAssistantMessage: false,
+        isStreaming: false,
+        lastChunkAt: undefined,
         settlementTimer: null,
       };
       this.sessions.set(sessionId, tracker);
@@ -674,6 +696,8 @@ export class BackgroundTasksTracker {
     }
     tracker.activePromptId = promptId;
     tracker.hasAssistantMessage = false;
+    tracker.isStreaming = false;
+    tracker.lastChunkAt = undefined;
     tracker.inFlightToolCallIds.clear();
     const activeEntries = tracker.entries.filter((e) => e.status !== "completed");
     tracker.entries = activeEntries;
@@ -718,10 +742,53 @@ export class BackgroundTasksTracker {
   onAssistantChunk(sessionId: string): void {
     const tracker = this.sessions.get(sessionId);
     if (!tracker) return;
+    const now = Date.now();
+    const isActivelyStreaming =
+      tracker.isStreaming &&
+      tracker.lastChunkAt !== undefined &&
+      now - tracker.lastChunkAt < this.streamIdleMs;
+    if (!isActivelyStreaming && tracker.inFlightToolCallIds.size > 0) {
+      tracker.inFlightToolCallIds.clear();
+    }
+    tracker.isStreaming = true;
+    tracker.lastChunkAt = now;
     tracker.hasAssistantMessage = true;
     if (tracker.settlementTimer) {
       clearTimeout(tracker.settlementTimer);
       tracker.settlementTimer = null;
+    }
+  }
+
+  onUsageUpdate(sessionId: string): void {
+    const tracker = this.sessions.get(sessionId);
+    if (!tracker) return;
+    tracker.isStreaming = false;
+    tracker.lastChunkAt = undefined;
+  }
+
+  getUnsettledUpstreamPrompt(sessionId: string): UnsettledUpstreamPrompt | undefined {
+    return this.unsettledUpstreamPrompts.get(sessionId);
+  }
+
+  isUnwinding(sessionId: string): boolean {
+    return Boolean(this.unsettledUpstreamPrompts.get(sessionId)?.unwinding);
+  }
+
+  resolveUnsettledUpstreamPrompt(promptId: string | number): void {
+    for (const [sessionId, entry] of this.unsettledUpstreamPrompts.entries()) {
+      if (entry.promptId === promptId) {
+        this.unsettledUpstreamPrompts.delete(sessionId);
+        entry.resolve();
+        break;
+      }
+    }
+  }
+
+  clearUnsettledUpstreamPrompt(sessionId: string): void {
+    const entry = this.unsettledUpstreamPrompts.get(sessionId);
+    if (entry) {
+      this.unsettledUpstreamPrompts.delete(sessionId);
+      entry.resolve();
     }
   }
 
@@ -794,6 +861,17 @@ export class BackgroundTasksTracker {
         const first = this.settledPromptIds.values().next().value;
         if (first !== undefined) this.settledPromptIds.delete(first);
       }
+      this.clearUnsettledUpstreamPrompt(sessionId);
+      let resolveFn!: () => void;
+      const promise = new Promise<void>((resolve) => {
+        resolveFn = resolve;
+      });
+      this.unsettledUpstreamPrompts.set(sessionId, {
+        promptId,
+        unwinding: false,
+        promise,
+        resolve: resolveFn,
+      });
       const settlementMsg = createPromptSettlementMessage(promptId);
       this.forwardInbound?.(settlementMsg);
     }, delayMs);
@@ -988,6 +1066,7 @@ export class BackgroundTasksTracker {
     if (!tracker) return { planMsg: null, cancelPromptMsg: null };
     this.clearSettlementTimer(sessionId);
     this.clearActivePromptId(sessionId);
+    this.clearUnsettledUpstreamPrompt(sessionId);
     tracker.isWaiting = false;
     tracker.pendingPlan = null;
     for (const entry of tracker.entries) {
@@ -1027,6 +1106,10 @@ export class BackgroundTasksTracker {
         tracker.settlementTimer = null;
       }
     }
+    for (const entry of this.unsettledUpstreamPrompts.values()) {
+      entry.resolve();
+    }
+    this.unsettledUpstreamPrompts.clear();
     this.sessions.clear();
     this.promptIdToSessionId.clear();
     this.settledPromptIds.clear();
@@ -1394,12 +1477,14 @@ function handleInboundResponse(
 
   if (tracker.isPromptSettled(id)) {
     tracker.clearPromptSettled(id);
+    tracker.resolveUnsettledUpstreamPrompt(id);
     return [];
   }
   const sessionId = tracker.getSessionForPromptId(id);
   if (sessionId) {
     tracker.clearSettlementTimer(sessionId);
     tracker.clearActivePromptId(sessionId);
+    tracker.resolveUnsettledUpstreamPrompt(id);
   }
   return [msg];
 }
@@ -1419,6 +1504,7 @@ function handleAssistantStreamState(
   ) {
     tracker.onAssistantChunk(sessionId);
   } else if (u.sessionUpdate === SESSION_UPDATES.USAGE_UPDATE) {
+    tracker.onUsageUpdate(sessionId);
     if (tracker.canSettlePrompt(sessionId)) {
       tracker.armSettlementTimer(sessionId);
     }
@@ -1431,7 +1517,9 @@ function handleToolCallStreamState(
 ): void {
   const { sessionId, update } = extracted;
   if (update.sessionUpdate === SESSION_UPDATES.TOOL_CALL) {
-    tracker.onToolCallStart(sessionId, update.toolCallId);
+    if (update.status !== "completed" && update.status !== "failed") {
+      tracker.onToolCallStart(sessionId, update.toolCallId);
+    }
     return;
   }
   if (update.sessionUpdate === SESSION_UPDATES.TOOL_CALL_UPDATE) {
@@ -1444,6 +1532,34 @@ function handleToolCallStreamState(
   }
 }
 
+function isSuppressedDuringUnwind(
+  msg: AcpStreamMessage,
+  sessionId: string | undefined,
+  tracker: BackgroundTasksTracker,
+): boolean {
+  if (!sessionId || !tracker.isUnwinding(sessionId)) return false;
+  if (!isMethod(msg, ACP_METHODS.SESSION_UPDATE)) return false;
+  const u = (msg.params as SessionUpdateParams | undefined)?.update;
+  return u?.sessionUpdate !== SESSION_UPDATES.TOOL_CALL_UPDATE;
+}
+
+function resolveInboundPlan(
+  msg: AcpStreamMessage,
+  sessionId: string | undefined,
+  tracker: BackgroundTasksTracker,
+): { sessionId: string; entries: PlanEntry[] } | null {
+  const extracted = extractToolCallUpdate(msg);
+  if (extracted) {
+    handleToolCallStreamState(extracted, tracker);
+    const entries = processInboundToolCall(extracted.sessionId, extracted.update, tracker);
+    return entries ? { sessionId: extracted.sessionId, entries } : null;
+  }
+
+  if (!sessionId) return null;
+  const entries = processInboundSessionUpdate(msg, sessionId, tracker);
+  return entries ? { sessionId, entries } : null;
+}
+
 function processInbound(
   msg: AcpStreamMessage,
   tracker: BackgroundTasksTracker,
@@ -1453,23 +1569,16 @@ function processInbound(
   if (responseResult) return responseResult;
 
   const sessionId = extractSessionId(msg) ?? context?.session?.sessionId;
+  if (isSuppressedDuringUnwind(msg, sessionId, tracker)) {
+    return [];
+  }
+
   if (sessionId) {
     handleAssistantStreamState(sessionId, msg, tracker);
   }
 
-  const extracted = extractToolCallUpdate(msg);
-  if (extracted) {
-    handleToolCallStreamState(extracted, tracker);
-    const plan = processInboundToolCall(extracted.sessionId, extracted.update, tracker);
-    return plan ? [msg, createPlanUpdateMessage(extracted.sessionId, plan)] : [msg];
-  }
-
-  if (sessionId) {
-    const plan = processInboundSessionUpdate(msg, sessionId, tracker);
-    if (plan) return [msg, createPlanUpdateMessage(sessionId, plan)];
-  }
-
-  return [msg];
+  const plan = resolveInboundPlan(msg, sessionId, tracker);
+  return plan ? [msg, createPlanUpdateMessage(plan.sessionId, plan.entries)] : [msg];
 }
 
 function processStderrLine(
@@ -1531,14 +1640,74 @@ function handleOutboundCancel(
   }
 }
 
+async function waitForUnwind(promise: Promise<void>, timeoutMs: number): Promise<void> {
+  let timer: NodeJS.Timeout | undefined;
+  const timeoutPromise = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, timeoutMs);
+    timer.unref?.();
+  });
+  try {
+    await Promise.race([promise, timeoutPromise]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function unwindUnsettledPrompt(
+  sessionId: string,
+  tracker: BackgroundTasksTracker,
+  context: OutboundContext,
+  unwindTimeoutMs: number,
+): Promise<void> {
+  const unsettled = tracker.getUnsettledUpstreamPrompt(sessionId);
+  if (!unsettled) return;
+
+  unsettled.unwinding = true;
+  if (context.writeToChild) {
+    try {
+      await context.writeToChild({
+        jsonrpc: "2.0",
+        method: ACP_METHODS.SESSION_CANCEL,
+        params: { sessionId },
+      } as unknown as AcpStreamMessage);
+      await waitForUnwind(unsettled.promise, unwindTimeoutMs);
+    } catch {
+      // Fall through to recycle recovery below
+    }
+  }
+
+  if (tracker.getUnsettledUpstreamPrompt(sessionId)?.promptId !== unsettled.promptId) {
+    return;
+  }
+
+  tracker.clearUnsettledUpstreamPrompt(sessionId);
+  tracker.clearPromptSettled(unsettled.promptId);
+  repairOrphanedCheckpoints(sessionId);
+
+  const targetSession =
+    context.session ??
+    (context.sessionCache ? getOrCreateSession(context.sessionCache, sessionId) : undefined);
+  if (targetSession && context.triggerRecycle) {
+    targetSession.needsRecycle = true;
+    await context.triggerRecycle(targetSession);
+  }
+}
+
 function handleOutbound(
   msg: AcpStreamMessage,
   tracker: BackgroundTasksTracker,
   context: OutboundContext,
-): AcpStreamMessage {
+  unwindTimeoutMs: number,
+): AcpStreamMessage | Promise<AcpStreamMessage> {
   const sessionId = extractSessionId(msg);
   if (isMethod(msg, ACP_METHODS.SESSION_PROMPT)) {
     const promptId = (msg as { id?: string | number }).id;
+    if (sessionId && tracker.getUnsettledUpstreamPrompt(sessionId)) {
+      return unwindUnsettledPrompt(sessionId, tracker, context, unwindTimeoutMs).then(() => {
+        tracker.onPromptStart(sessionId, promptId);
+        return msg;
+      });
+    }
     if (sessionId) tracker.onPromptStart(sessionId, promptId);
   } else if (isMethod(msg, ACP_METHODS.SESSION_CANCEL)) {
     if (sessionId) handleOutboundCancel(sessionId, tracker, context);
@@ -1547,9 +1716,10 @@ function handleOutbound(
 }
 
 export function createSilentBackgroundTasksFix(
-  _options?: BackgroundTasksOptions | undefined,
+  options?: BackgroundTasksOptions | undefined,
 ): AcpFix & { tracker: BackgroundTasksTracker } {
-  const tracker = new BackgroundTasksTracker();
+  const tracker = new BackgroundTasksTracker(options);
+  const unwindTimeoutMs = options?.cancelUnwindTimeoutMs ?? DEFAULT_UNWIND_TIMEOUT_MS;
 
   return {
     name: "silent-background-tasks",
@@ -1557,11 +1727,14 @@ export function createSilentBackgroundTasksFix(
       "Exposes background subagents and scheduled tasks via synthesized ACP session/update plan notifications",
     tracker,
 
-    onOutbound(msg: AcpStreamMessage, context: OutboundContext): AcpStreamMessage {
+    onOutbound(
+      msg: AcpStreamMessage,
+      context: OutboundContext,
+    ): AcpStreamMessage | Promise<AcpStreamMessage> {
       if (context.forwardInbound) {
         tracker.setForwardInbound(context.forwardInbound);
       }
-      return handleOutbound(msg, tracker, context);
+      return handleOutbound(msg, tracker, context, unwindTimeoutMs);
     },
 
     onInbound(msg: AcpStreamMessage, context: InboundContext): AcpStreamMessage[] {
@@ -1585,6 +1758,12 @@ export function createSilentBackgroundTasksFix(
       if (pendingPlan) messages.push(pendingPlan);
       if (planMsg && (!pendingPlan || planMsg !== pendingPlan)) messages.push(planMsg);
       return messages;
+    },
+
+    onRecycle(session): void {
+      tracker.clearSettlementTimer(session.sessionId);
+      tracker.clearActivePromptId(session.sessionId);
+      tracker.clearUnsettledUpstreamPrompt(session.sessionId);
     },
 
     dispose(): void {

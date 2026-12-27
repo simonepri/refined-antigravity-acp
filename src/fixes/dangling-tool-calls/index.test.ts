@@ -319,4 +319,75 @@ describe("dangling-tool-calls fix", () => {
       },
     });
   });
+
+  it("flushes dangling tool calls from a later step after usage_update ends an earlier text stream", () => {
+    const fix = createToolCallCleanupFix();
+    const sessionId = "s1";
+
+    // 1. Earlier step streams assistant text and finishes with usage_update
+    fix.onInbound!(makeMessageChunk(sessionId, "Step 1 status update."), dummyContext);
+    fix.onInbound!(
+      {
+        jsonrpc: "2.0",
+        method: ACP_METHODS.SESSION_UPDATE,
+        params: {
+          sessionId,
+          update: {
+            sessionUpdate: SESSION_UPDATES.USAGE_UPDATE,
+            used: 500,
+            size: 100000,
+          },
+        },
+      },
+      dummyContext,
+    );
+
+    // 2. Subsequent step invokes view_file but upstream omits its terminal tool_call_update
+    fix.onInbound!(makeToolCallMessage(sessionId, "call_view_file", "in_progress"), dummyContext);
+
+    // 3. Final assistant summary streams: dangling view_file MUST be auto-completed first
+    const finalChunk = makeMessageChunk(sessionId, "All checks passed.");
+    const out = fix.onInbound!(finalChunk, dummyContext) as AcpStreamMessage[];
+
+    expect(out).toHaveLength(2);
+    expect(out[0]).toMatchObject({
+      method: ACP_METHODS.SESSION_UPDATE,
+      params: {
+        sessionId,
+        update: {
+          sessionUpdate: SESSION_UPDATES.TOOL_CALL_UPDATE,
+          toolCallId: "call_view_file",
+          status: "completed",
+        },
+      },
+    });
+    expect(out[1]).toBe(finalChunk);
+  });
+
+  it("flushes dangling tool calls from a later step after the stream idle window elapses", async () => {
+    const fix = createToolCallCleanupFix({ streamIdleMs: 25 });
+    const sessionId = "s1";
+
+    fix.onInbound!(makeMessageChunk(sessionId, "Initial message."), dummyContext);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    fix.onInbound!(makeToolCallMessage(sessionId, "call_after_idle", "in_progress"), dummyContext);
+
+    const nextChunk = makeMessageChunk(sessionId, "Follow-up message.");
+    const out = fix.onInbound!(nextChunk, dummyContext) as AcpStreamMessage[];
+
+    expect(out).toHaveLength(2);
+    expect(out[0]).toMatchObject({
+      method: ACP_METHODS.SESSION_UPDATE,
+      params: {
+        sessionId,
+        update: {
+          sessionUpdate: SESSION_UPDATES.TOOL_CALL_UPDATE,
+          toolCallId: "call_after_idle",
+          status: "completed",
+        },
+      },
+    });
+    expect(out[1]).toBe(nextChunk);
+  });
 });

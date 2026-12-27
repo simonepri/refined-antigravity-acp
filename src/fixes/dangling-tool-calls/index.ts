@@ -53,11 +53,23 @@ function createToolCompletionMessage(sessionId: string, toolCallId: string): Acp
   };
 }
 
+const DEFAULT_STREAM_IDLE_MS = 200;
+
+export interface DanglingToolCallsOptions {
+  streamIdleMs?: number | undefined;
+}
+
 export class ToolCallTracker {
   private readonly activeToolCalls = new Map<string, Set<string>>();
   private readonly toolTitles = new Map<string, string>();
   private readonly sessionMessageIds = new Map<string, string>();
   private readonly streamingSessions = new Set<string>();
+  private readonly lastChunkAt = new Map<string, number>();
+  private readonly streamIdleMs: number;
+
+  constructor(options?: DanglingToolCallsOptions) {
+    this.streamIdleMs = options?.streamIdleMs ?? DEFAULT_STREAM_IDLE_MS;
+  }
 
   setTitle(toolCallId: string, title: string): void {
     this.toolTitles.set(toolCallId, title);
@@ -79,17 +91,27 @@ export class ToolCallTracker {
   clearMessageId(sessionId: string): void {
     this.sessionMessageIds.delete(sessionId);
     this.streamingSessions.delete(sessionId);
+    this.lastChunkAt.delete(sessionId);
   }
 
   isStreaming(sessionId: string): boolean {
-    return this.streamingSessions.has(sessionId);
+    if (!this.streamingSessions.has(sessionId)) return false;
+    const last = this.lastChunkAt.get(sessionId);
+    if (last !== undefined && Date.now() - last >= this.streamIdleMs) {
+      this.streamingSessions.delete(sessionId);
+      this.lastChunkAt.delete(sessionId);
+      return false;
+    }
+    return true;
   }
 
   setStreaming(sessionId: string, streaming: boolean): void {
     if (streaming) {
       this.streamingSessions.add(sessionId);
+      this.lastChunkAt.set(sessionId, Date.now());
     } else {
       this.streamingSessions.delete(sessionId);
+      this.lastChunkAt.delete(sessionId);
     }
   }
 
@@ -152,6 +174,7 @@ export class ToolCallTracker {
     this.toolTitles.clear();
     this.sessionMessageIds.clear();
     this.streamingSessions.clear();
+    this.lastChunkAt.clear();
   }
 }
 
@@ -247,6 +270,10 @@ function processInbound(msg: AcpStreamMessage, tracker: ToolCallTracker): AcpStr
     handleToolCallUpdate(update, sessionId, tracker);
     return [msg];
   }
+  if (kind === SESSION_UPDATES.USAGE_UPDATE) {
+    tracker.setStreaming(sessionId, false);
+    return [msg];
+  }
   if (
     kind === SESSION_UPDATES.AGENT_MESSAGE_CHUNK ||
     kind === SESSION_UPDATES.AGENT_THOUGHT_CHUNK
@@ -264,8 +291,10 @@ function processOutbound(msg: AcpStreamMessage, tracker: ToolCallTracker): AcpSt
   return msg;
 }
 
-export function createDanglingToolCallsFix(): AcpFix & { tracker: ToolCallTracker } {
-  const tracker = new ToolCallTracker();
+export function createDanglingToolCallsFix(
+  options?: DanglingToolCallsOptions,
+): AcpFix & { tracker: ToolCallTracker } {
+  const tracker = new ToolCallTracker(options);
 
   return {
     name: "dangling-tool-calls",

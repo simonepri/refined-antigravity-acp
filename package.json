@@ -1,6 +1,6 @@
 {
   "name": "@simonepri/refined-antigravity-acp",
-  "version": "1.8.1",
+  "version": "1.8.2",
   "description": "🤦 A Google Antigravity ACP binary that actually works.",
   "keywords": [
     "acp",
